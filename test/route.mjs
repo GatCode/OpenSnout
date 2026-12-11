@@ -1,0 +1,12 @@
+import assert from 'node:assert/strict';
+import { routeTracks } from '../app/lib/audio.js';
+const L = 1, R = 2, A = { route: 'auto' };
+assert.deepEqual(routeTracks([{ ...A, allocation: L }]), [[true, true]], 'one left track plays on both');
+assert.deepEqual(routeTracks([{ ...A, allocation: L }, { ...A, allocation: R }]), [[true, false], [false, true]], 'left + right = stereo');
+assert.deepEqual(routeTracks([{ ...A, allocation: L }, { ...A, allocation: R }, { ...A, allocation: 0 }]), [[true, false], [false, true], [true, true]], 'unknown joins both sides');
+assert.deepEqual(routeTracks([{ ...A, allocation: L }, { ...A, allocation: L }]), [[true, true], [true, true]], 'two left tracks, no right: both');
+assert.deepEqual(routeTracks([{ ...A, allocation: 0 }, { ...A, allocation: 0 }]), [[true, true], [true, true]], 'no location: both');
+assert.deepEqual(routeTracks([{ ...A, allocation: L | R }, { ...A, allocation: L }, { ...A, allocation: R }]), [[true, true], [true, false], [false, true]], 'L+R allocation plays on both');
+assert.deepEqual(routeTracks([{ route: 'right', allocation: L }, { route: 'left', allocation: R }]), [[false, true], [true, false]], 'manual choice wins');
+assert.deepEqual(routeTracks([{ route: 'both', allocation: L }, { ...A, allocation: R }]), [[true, true], [false, true]], 'manual both keeps auto stereo for the other');
+console.log('ok');

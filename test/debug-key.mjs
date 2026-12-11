@@ -1,0 +1,22 @@
+import { readFileSync } from 'node:fs';
+import assert from 'node:assert/strict';
+import { openBtt, readLtks } from '../app/lib/btt.js';
+import { buildModel } from '../app/lib/model.js';
+import { debugLtks } from '../app/ext/builtin/smp.js';
+import { audioStreams } from '../app/lib/audio.js';
+import { trace } from './trace.mjs';
+
+const buf = readFileSync(trace('CIS.btt'));
+const packets = openBtt(buf).packets;
+assert.equal((await readLtks(buf)).length, 0, 'trace stores no key');
+const plain = buildModel(packets);
+assert.ok(plain.conns.every(c => !c.key));
+const ltks = await debugLtks(plain.conns);
+assert.equal(ltks.length, 1);
+assert.equal(Buffer.from(ltks[0].ltk).reverse().toString('hex'), 'c4c7c542855afe32fb5bc0d00408c4e3');
+const model = buildModel(packets, { keys: { ltk: ltks.map(k => k.ltk) } });
+assert.ok(model.conns.every(c => c.key), 'connection decrypts');
+assert.equal(model.items.filter(it => it.status === 'Encrypted').length, 0);
+assert.ok(model.items.some(it => it.title === 'SMP Pairing Public Key (debug key)'));
+assert.ok(audioStreams(model).every(s => !s.encrypted), 'CIS audio decrypts');
+console.log('ok');

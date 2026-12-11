@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>OpenSnout</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script>document.documentElement.dataset.theme = { light: 'light', dark: 'dark' }[localStorage.getItem('opensnout.theme')] || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');</script>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="assets/icon.svg" type="image/svg+xml">
+</head>
+<body>
+<header class="toolbar" data-tauri-drag-region="deep">
+  <label class="btn tb" title="Open a .snout, .btt, .pcap or .pcapng trace, or a CSV, XML or TXT export (⌘O)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3H6l1.5 1.5h5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"/></svg>Open<input id="file" type="file" accept=".snout,.btt,.pcap,.pcapng,.csv,.xml,.txt" hidden></label>
+  <button id="capBtn" class="tb" hidden title="Capture live from ESP32-S31 receivers"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="1.4"/><path d="M5.3 5.3a3.8 3.8 0 0 0 0 5.4M10.7 5.3a3.8 3.8 0 0 1 0 5.4M3.2 3.2a6.8 6.8 0 0 0 0 9.6M12.8 3.2a6.8 6.8 0 0 1 0 9.6"/></svg><span>Live Capture</span></button>
+  <button id="saveBtn" class="tb" disabled title="Save the trace as .snout, .pcap or .txt (⌘S)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v7.5M4.8 7 8 10.2 11.2 7M3 13.2h10"/></svg>Save</button>
+  <span class="divider"></span>
+  <button id="keysBtn" class="tb" title="Keys used to decrypt connections, CIS, BIGs and extension protocols"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5.2" cy="10.8" r="2.7"/><path d="M7.1 8.9 13 3M10.8 5.2l1.7 1.7M9.3 6.7l1.3 1.3"/></svg>Keys</button>
+  <button id="extBtn" class="tb" title="Protocol and audio extensions, and saved presets"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.5h3.2a1.6 1.6 0 1 1 3.1 0h3.2v3.2a1.6 1.6 0 1 1 0 3.1v2.7H3z"/></svg>Extensions</button>
+  <span id="fileName"></span>
+  <label title="Which items the list shows">
+    <select id="filter" aria-label="Filter">
+      <option value="nobg" selected>Hide Background</option>
+      <option value="all">All Items</option>
+      <option value="iso">Audio (ISO)</option>
+      <option value="conn">Connections and CIS</option>
+      <option value="adv">Advertising</option>
+    </select>
+  </label>
+  <select id="device" aria-label="Device" title="Show only items of one device"><option value="">All Devices</option></select>
+  <button id="themeBtn" class="tb" data-pref="system"><svg class="system" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5v11A5.5 5.5 0 0 0 8 2.5z" fill="currentColor"/></svg><svg class="light" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.8"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1"/></svg><svg class="dark" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 9.6A5.5 5.5 0 1 1 6.4 3a4.3 4.3 0 0 0 6.6 6.6z"/></svg></button>
+  <input id="search" type="search" placeholder="Search" title="Search items, addresses and payload hex" aria-label="Search">
+</header>
+
+<dialog id="capDlg">
+  <form method="dialog">
+    <h3>Live Capture</h3>
+    <p class="muted">Captures from ESP32-S31 boards on your network. One board hears half of the Bluetooth band, including advertising channels 37 and 38. Two boards hear all 40 channels.</p>
+    <div id="capBoards"></div>
+    <div class="cap-row">
+      <button type="button" id="capFind">Find Boards</button>
+      <input id="capAddr" placeholder="or type an address, e.g. 192.168.1.50" size="30" spellcheck="false">
+      <button type="button" id="capAdd">Add</button>
+    </div>
+    <p id="capMsg" class="muted"></p>
+    <details id="capSetup">
+      <summary>Set up a new board</summary>
+      <ol>
+        <li><b>Install the firmware.</b> Connect the board's <i>UART</i> USB port to this Mac, then choose it here. OpenSnout downloads the esp-sdr streaming firmware from espargos.net and installs it.
+          <div class="cap-row"><select id="capPort"></select> <button type="button" id="capPorts" title="Look for boards again">↻</button> <button type="button" id="capFlash">Install Firmware</button></div>
+          <progress id="capProg" max="1" value="0" hidden></progress>
+          <p id="capFlashMsg" class="muted"></p></li>
+        <li><b>Connect Ethernet.</b> Connect the board's Ethernet port to a gigabit router or switch, which gives the board its address. USB can stay connected to power the board. Connected straight to a USB Ethernet adapter on this Mac instead? Nothing gives the board an address until you open System Settings › General › Sharing, click ⓘ next to Internet Sharing, share from Wi-Fi to every adapter with a board, turn Internet Sharing on and reset the boards. They then get 192.168.2.x addresses.</li>
+        <li><b>Click Find Boards.</b> The board shows up in the list above.</li>
+      </ol>
+    </details>
+    <div class="dlg-buttons"><button value="cancel">Cancel</button> <button type="button" id="capStart" class="primary">Start Capture</button></div>
+  </form>
+</dialog>
+
+<dialog id="keysDlg">
+  <form method="dialog">
+    <h3>Encryption Keys</h3>
+    <p class="muted">One key per line. Keys stay in memory until OpenSnout quits.</p>
+    <div id="traceKeys"></div>
+    <div id="keyKinds"></div>
+    <p id="keysErr" class="bad"></p>
+    <div class="dlg-buttons"><button value="cancel">Cancel</button> <button id="keysApply" value="apply" class="primary">Decode Again</button></div>
+  </form>
+</dialog>
+
+<dialog id="extDlg">
+  <form method="dialog">
+    <h3>Extensions</h3>
+    <p class="muted" title="Presets are Manual codec settings saved from the Codec menu. Your extensions are saved in OpenSnout and apply to every trace.">Extensions decode protocols and vendor audio. Presets run first, then yours, then the built-in ones.</p>
+    <p id="extWarnings" class="bad"></p>
+    <div class="ext-grid">
+      <div class="ext-side"><div id="extList"></div></div>
+      <div class="ext-main">
+        <div id="extHead"></div>
+        <textarea id="extSrc" spellcheck="false" autocomplete="off"></textarea>
+        <p id="extMsg"></p>
+        <div class="ext-btns"><button type="button" id="extSave">Save and Apply</button> <button type="button" id="extCopy">Duplicate</button> <button type="button" id="extDel">Delete</button></div>
+        <details open><summary>Streams in the Open Trace</summary><ul id="extStreams"></ul></details>
+      </div>
+    </div>
+    <div class="dlg-buttons"><button value="close" class="primary">Done</button></div>
+  </form>
+</dialog>
+
+<dialog id="saveDlg">
+  <form method="dialog">
+    <h3>Save Trace</h3>
+    <p><label>Format <select id="saveFmt">
+      <option value="snout">OpenSnout trace (.snout)</option>
+      <option value="pcap">Wireshark and other tools (.pcap)</option>
+      <option value="txt">Packet list (.txt)</option>
+    </select></label></p>
+    <div id="saveOpts">
+      <p><label><input type="checkbox" id="saveKeys" checked> <span id="saveKeysLabel"></span></label></p>
+      <p class="muted">Include extensions, so that others see the trace as you do. They run only for this trace, and only if the person who opens it agrees.</p>
+      <ul id="saveExt" class="plain"></ul>
+    </div>
+    <div class="dlg-buttons"><button value="cancel">Cancel</button> <button value="save" class="primary">Save…</button></div>
+  </form>
+</dialog>
+
+<dialog id="bundleDlg">
+  <form method="dialog">
+    <h3>Run the Extensions in This Trace?</h3>
+    <p id="bundleMsg"></p>
+    <ul id="bundleList"></ul>
+    <p class="muted">Extensions are code. Run them only if you trust the person who sent the trace. They apply to this trace only and are not added to your extensions.</p>
+    <div class="dlg-buttons"><button value="no">Don't Run</button> <button value="yes" class="primary">Run Extensions</button></div>
+  </form>
+</dialog>
+
+<main class="layout">
+  <section class="pane overview">
+    <div class="pane-title">Low Energy Overview <span id="count" class="muted"></span></div>
+    <div class="table-head" id="head" role="row"></div>
+    <div class="table-body" id="body" tabindex="0" role="grid" aria-label="Low Energy Overview" aria-rowcount="0"><div id="spacer"></div><div id="rows"></div></div>
+    <div class="welcome" id="welcome">
+      <img src="assets/icon.svg" alt="">
+      <h2>Open a Bluetooth LE Trace</h2>
+      <p>Drop an Ellisys .btt trace, a .pcap or .pcapng capture, or a CSV, XML or TXT packet export, anywhere in this window.</p>
+      <div class="welcome-buttons"><button type="button" class="primary" id="welcomeOpen">Open Trace…</button><button type="button" id="welcomeCap" hidden>Live Capture…</button></div>
+    </div>
+  </section>
+  <div class="split split-v" id="splitV" title="Drag to resize"></div>
+  <div class="split split-h" id="splitH" title="Drag to resize"></div>
+
+  <section class="pane side">
+    <div class="pane-title">Details</div>
+    <div id="details" class="details"><p class="placeholder">No Selection</p></div>
+    <div class="pane-title">Data</div>
+    <div id="hex" class="hex"><p class="placeholder">No Selection</p></div>
+  </section>
+
+  <section class="pane bottom">
+    <div class="tabs">
+      <div class="segmented" role="tablist" aria-label="Bottom panel"><button class="tab" data-tab="audio" role="tab" aria-selected="false">Audio</button><button class="tab active" data-tab="timing" role="tab" aria-selected="true">Timing</button></div>
+      <span id="audioControls" class="controls hidden">
+        <span class="group"><button id="play" class="icon" disabled title="Play or pause (Space)">Play</button><button id="stop" class="icon" disabled title="Stop" aria-label="Stop"></button></span>
+        <label title="Codec"><select id="codec" aria-label="Codec">
+          <option value="auto">Auto</option>
+          <option value="observed">From traffic</option>
+          <option value="declared">From BASE</option>
+          <option value="manual">Manual</option>
+        </select></label>
+        <button id="forgetPreset" hidden></button>
+        <label><input id="dc" type="checkbox" checked> Remove DC</label>
+        <label title="Also play SDUs that could not be decrypted. The result is noise."><input id="rawEnc" type="checkbox"> Encrypted</label>
+        <label title="Missing frames: Conceal plays what the decoder fills in (packet-loss concealment); Gaps silent plays silence instead."><select id="plcMode" aria-label="Missing frames"><option value="conceal">PLC</option><option value="silent">Gaps silent</option></select></label>
+        <label title="Mark each frame under the waveform: amber concealed by PLC, red lost and muted."><input id="frameStatus" type="checkbox"> Frame status</label>
+        <label id="outDevWrap" hidden title="Output device. If it disconnects, playback moves to the system default and comes back when it reconnects."><select id="outDev"><option value="">System default</option></select><button id="outDevScan" title="Rescan output devices" aria-label="Rescan">↻</button> <small id="outDevNow" class="muted"></small></label>
+        <label title="Playback gain">Gain <input id="gain" type="range" min="-40" max="40" value="0"> <span id="gainVal">0 dB</span></label>
+        <span class="group"><select id="saveKind" disabled aria-label="What to save" title="What to save">
+          <option value="wav" title="Mixed as you hear it: PLC setting, gain and DC removal applied">WAV</option>
+          <option value="silent" title="One channel per stream, missing frames as silence, no gain">WAV, gaps silent</option>
+          <option value="lc3" title="Encoded frames as captured, one liblc3 .lc3 file per stream; a lost frame is a zero-length record">LC3 frames</option>
+          <option value="csv" title="One row per frame: stream, time, received / concealed / muted, bytes">Frame report</option>
+        </select><button id="saveWav" disabled>Save</button></span>
+      </span>
+    </div>
+    <div id="manualCodec" class="manual" hidden>
+      <b>Manual Codec</b>
+      <label>Sample rate <select id="mRate"><option value="8">8 kHz</option><option value="16">16 kHz</option><option value="24">24 kHz</option><option value="32">32 kHz</option><option value="48">48 kHz</option><option value="96">96 kHz</option></select></label>
+      <label>Frame <select id="mFrame"><option value="2.5">2.5 ms</option><option value="5">5 ms</option><option value="7.5">7.5 ms</option><option value="10">10 ms</option></select></label>
+      <label title="LC3plus High-Resolution mode (48/96 kHz only)"><input id="mHr" type="checkbox"> LC3plus HR</label>
+      <label title="Where the codec frame sits in each SDU. Bytes outside it (vendor headers, trailers, sideband data) are skipped.">Audio bytes: start <input id="mOff" type="number" min="0" value="0"></label>
+      <label>length <input id="mLen" type="number" min="1"></label>
+      <span id="mInfo" class="muted"></span>
+      <span class="grow"></span>
+      <input id="presetName" placeholder="Preset name" size="12">
+      <button id="savePreset" title="Use these settings for every stream with the same codec ID and SDU size and interval, in this and later traces">Save Preset</button>
+    </div>
+    <div class="view hidden" id="audioView"><div class="lanes" id="audioLanes"></div><canvas id="audioCanvas" role="img" aria-label="Audio waveforms. Click to move the playhead. Drag to measure, Ctrl-drag, Option-drag or scroll sideways to pan."></canvas><p class="placeholder">No Audio Streams</p></div>
+    <div class="view" id="timingView"><div class="lanes" id="timingLanes"></div><canvas id="timingCanvas" role="img" aria-label="Packet timing per lane. Click a packet to select it. Drag to measure, drag a measurement edge to adjust it, Ctrl-drag, Option-drag or scroll sideways to pan."></canvas><p class="placeholder">No Trace Open</p></div>
+  </section>
+</main>
+<footer class="status"><span id="status">Ready</span><span id="viewInfo"></span><span id="appVersion"></span></footer>
+<div id="drop" class="drop hidden">Drop a trace to open it, or an extension (.js) to add it</div>
+<script type="module" src="main.js"></script>
+</body>
+</html>

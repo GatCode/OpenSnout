@@ -1,0 +1,146 @@
+<p align="center">
+  <img width="500" src="app/assets/logo.svg" alt="OpenSnout">
+  <h3 align="center">Open-source Bluetooth Low Energy sniffer and analyzer</h3>
+  <p align="center">
+    <img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-blue">
+    <img alt="Bluetooth LE" src="https://img.shields.io/badge/Bluetooth-LE%20Audio-blue">
+    <img alt="macOS" src="https://img.shields.io/badge/macOS-blue">
+    <img alt="Tauri" src="https://img.shields.io/badge/Tauri-blue">
+    <img alt="MCP" src="https://img.shields.io/badge/MCP-blue">
+  </p>
+</p>
+<br>
+
+## About
+
+OpenSnout decodes Bluetooth LE traces and plays their LE Audio streams. It captures live with two low-cost ESP32-S31 boards, or opens traces from Ellisys and Wireshark. BabbleSim simulations should open too, after conversion (not tested).
+
+Professional analyzers cost thousands and decode only what their vendor supports. OpenSnout is not a measurement-grade tool. It covers daily trace work, and you can extend it for your own protocols.
+
+![OpenSnout with a broadcast audio trace open](docs/screenshot.png)
+
+## Features
+
+- **Live capture** of all 40 channels at once with two ESP32-S31 boards, no channel hopping.
+- **Decoding** of advertising, extended and periodic advertising, connections, LL control, L2CAP, ATT, GATT and SMP.
+- **LE Audio:** BIG, BIS, CIS and ASCS. Plays LC3, LC3plus and LC3plus High-Resolution, and saves any stream as WAV.
+- **Decryption** with an LTK or a broadcast code. OpenSnout derives the LTK itself from SMP debug-key pairings.
+- **Timing view** with every packet on a time axis. Drag to measure, with snapping to packet edges.
+- **Sharing:** a `.snout` file holds the packets and, optionally, the extensions and keys the trace needs. Also saves `.pcap` and a packet list as `.txt`.
+- **MCP server** for AI agents such as Claude to open, analyze and capture traces.
+
+## Extensions
+
+Every built-in protocol is an extension, and yours use the same interface. An extension can:
+
+- decode your own PDUs, AD structures, LL control, L2CAP or ATT data,
+- claim your own access addresses, CRC and whitening (live capture follows them too),
+- add list items, **Details** fields and **Timing** lanes,
+- decode vendor audio or bring your own audio codec,
+- add its own kind of key, or find keys in the trace.
+
+Write one in the app's **Extensions** window. Your code can stay private. Start from [`grptlk.js`](app/ext/grptlk.js) (vendor audio) or a built-in protocol in [`app/ext/builtin/`](app/ext/builtin/), and see [docs/extensions.md](docs/extensions.md) for the interface.
+
+## What it reads
+
+| Input | Status |
+| --- | --- |
+| OpenSnout trace (`.snout`) | Yes, with its extensions and keys |
+| Ellisys `.btt` trace | Yes, without Ellisys software. OpenSnout uses the LTKs stored in the trace. |
+| Ellisys CSV, XML and TXT exports | Yes, with fewer details than `.btt` |
+| OpenSnout live capture (`.txt`) | Yes |
+| BabbleSim simulation | Possible, not tested: convert the results with BabbleSim's `convert_results_to_ellisys` script, then open the output |
+| `.pcap` / `.pcapng` with Bluetooth LE link type 256 | Yes |
+| Frontline `.cfa`, Nordic nRF Sniffer (link type 272) | Not yet |
+
+## What it runs on
+
+| Platform or hardware | Status |
+| --- | --- |
+| macOS on Apple silicon | Tested on a MacBook Pro with M3 Pro |
+| Linux | Should build with Tauri. Not tested. |
+| Windows | The desktop app does not build yet: board discovery uses Unix network calls. The browser version runs. |
+| ESP32-S31 Function-CoreBoard with [esp-sdr](https://github.com/ESPARGOS/esp-sdr) firmware | Live capture. One board per half of the band, gigabit Ethernet. |
+
+> **Beta:** we tested live capture with two ESP32-S31 boards on a MacBook Pro with M3 Pro. OpenSnout does not support Bluetooth Classic, LE Coded in live capture or LE High Data Throughput yet.
+
+## Install
+
+There is no prebuilt release yet.
+
+### Desktop app (macOS)
+
+You need [Node.js](https://nodejs.org) 20 or newer, [Rust](https://rustup.rs) (stable) and the Xcode Command Line Tools (`xcode-select --install`).
+
+```bash
+npm install
+```
+
+```bash
+npm run build
+```
+
+Start the app and drop a trace on its window:
+
+```bash
+open src-tauri/target/release/bundle/macos/OpenSnout.app
+```
+
+To connect the boards for live capture, follow [Live capture](docs/user-guide.md#live-capture-esp32-s31) in the user guide.
+
+### Browser version
+
+No Rust needed. Serve the `app` folder and open http://localhost:8770:
+
+```bash
+python3 -m http.server 8770 -d app
+```
+
+The browser version reads and saves traces and plays audio. Live capture and firmware install need the desktop app.
+
+### AI agents (headless)
+
+The MCP server needs only Node.js 20 or newer. To open and analyze traces, you do not need `npm install` or a build:
+
+```bash
+claude mcp add opensnout -- node /path/to/OpenSnout/mcp/opensnout-mcp.mjs
+```
+
+For live capture, build the desktop app first (see above). Then start the server with capture turned on:
+
+```bash
+claude mcp add opensnout -e OPENSNOUT_CAPTURE=1 -- node /path/to/OpenSnout/mcp/opensnout-mcp.mjs
+```
+
+The server reads and writes files only in your home folder. [docs/mcp.md](docs/mcp.md) lists the tools and the settings that change this.
+
+## Documentation
+
+- [User guide](docs/user-guide.md): the views, keys, audio, packet exports and live capture
+- [Extensions](docs/extensions.md): write your own decoder
+- [MCP server](docs/mcp.md): tools and safety settings for AI agents
+- [Development](docs/development.md): code layout, tests and the `.btt` format
+
+## Licence
+
+OpenSnout is licensed under the [Apache License 2.0](LICENSE).
+
+## Credits and third-party licences
+
+OpenSnout uses the work of these projects. Thank you.
+
+| Project | Used for | Licence | Included in OpenSnout? |
+| --- | --- | --- | --- |
+| [liblc3](https://github.com/google/liblc3) (Google) | LC3 and LC3plus audio decoder, compiled to WebAssembly | Apache-2.0 | Yes: source in `vendor/liblc3` with its licence, binary in `app/wasm/lc3.wasm` |
+| [esp-sdr](https://github.com/ESPARGOS/esp-sdr) (ESPARGOS) | The `esp32s31-stream` firmware that turns an ESP32-S31 into an I/Q receiver | GPL-3.0 | No. OpenSnout downloads the firmware from espargos.net when you install it, and talks to the board over the network. |
+| [SoapyESPSDR](https://github.com/ESPARGOS/SoapyESPSDR) (ESPARGOS) | Reference for the board's control and streaming protocol | GPL-3.0 | No |
+| [espflash](https://github.com/esp-rs/espflash) | Writes the firmware to the board over USB | MIT or Apache-2.0 | Yes, as a Rust library |
+| [Tauri](https://tauri.app) and its dialog plugin | Desktop app shell, file dialogs | MIT or Apache-2.0 | Yes, as Rust libraries |
+| [cpal](https://github.com/RustAudio/cpal) | Audio output in the desktop app | Apache-2.0 | Yes, as a Rust library |
+| [RustFFT](https://github.com/ejmahler/RustFFT) | FFT in the live-capture receiver | MIT or Apache-2.0 | Yes, as a Rust library |
+| [serialport-rs](https://github.com/serialport/serialport-rs) | USB serial ports for firmware install | MPL-2.0 | Yes, as an unchanged Rust library |
+| [serde_json](https://github.com/serde-rs/json), [libc](https://github.com/rust-lang/libc), [percent-encoding](https://github.com/servo/rust-url) | JSON, system calls, URL encoding | MIT or Apache-2.0 | Yes, as Rust libraries |
+
+`cargo tree` in `src-tauri` lists all indirect Rust dependencies. Their licences are permissive (MIT, Apache-2.0, BSD, Zlib, Unicode, MPL-2.0).
+
+Ellisys and Bluetooth Analyzer are trademarks of Ellisys. Bluetooth is a trademark of the Bluetooth SIG. OpenSnout is not affiliated with Ellisys or the Bluetooth SIG.

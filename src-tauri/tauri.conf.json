@@ -1,0 +1,63 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "OpenSnout",
+  "version": "0.1.0",
+  "identifier": "dev.opensnout.app",
+  "build": {
+    "frontendDist": "../app"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "OpenSnout",
+        "width": 1500,
+        "height": 920,
+        "minWidth": 900,
+        "minHeight": 600,
+        "dragDropEnabled": false,
+        "theme": "Light",
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": {
+          "x": 20,
+          "y": 28
+        }
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self' data: 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://espargos.net; object-src 'none'; base-uri 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "DeveloperTool",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "fileAssociations": [
+      {
+        "ext": [
+          "snout"
+        ],
+        "name": "OpenSnout Trace",
+        "description": "OpenSnout trace",
+        "role": "Editor",
+        "rank": "Owner",
+        "mimeType": "application/x-opensnout",
+        "exportedType": {
+          "identifier": "dev.opensnout.trace",
+          "conformsTo": [
+            "public.data"
+          ]
+        }
+      }
+    ]
+  }
+}
