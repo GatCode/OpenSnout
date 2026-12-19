@@ -22,7 +22,7 @@ export function resolveCodec(stream, choice = 'auto', manual = null) {
     return { codec: codecName(frameUs, hr), sampleRate, frameUs, octets: frameLength, hr: !!hr, source: 'manual', reason: `Set by hand: bytes ${off}–${off + frameLength - 1} of each SDU.`, frame };
   }
   const x = stream.ext;
-  if (choice === 'auto' && x?.codec) return { hr: false, ...x.codec(stream), source: x.name, frame: x.frame, decode: x.decode, matches: true };
+  if (choice === 'auto' && x?.codec) return { hr: false, decode: x.decode, ...x.codec(stream), source: x.name, frame: x.frame, matches: true };
   const c = pickCodec(stream, choice);
   if (choice === 'auto' && (c.sampleRate === HR_ONLY_SAMPLE_RATE || c.octets > LC3_MAX_FRAME_BYTES)) {
     const why = c.sampleRate === HR_ONLY_SAMPLE_RATE ? '96 kHz' : `${c.octets}-byte frames`;

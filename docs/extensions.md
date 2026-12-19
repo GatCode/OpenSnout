@@ -22,6 +22,7 @@ export default {
 
 - `frames` has one `Uint8Array` per frame, after `frame()`. A lost frame is `null`.
 - Return `pcm` as a mono `Float32Array` with samples from -1 to 1, and `bad` as the number of concealed frames.
+- `codec` can return `decode` too. Then the extension picks the decoder for each stream: return `decode` for streams in your codec, and leave it out for LC3 streams.
 - The extension is an ES module. Top-level `await` works, so you can load a WebAssembly decoder before the first trace opens. Put the WebAssembly bytes in the file as Base64.
 
 **Private extensions:** extensions do not have to be in this repository. Keep the `.js` file where you want, for example in a private repository. Drop it on the OpenSnout window to add it. Drop a new version to replace the old one with the same `name`. The MCP server loads it with `add_extension`.

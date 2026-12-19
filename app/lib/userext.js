@@ -73,6 +73,7 @@ export default {
   // Decoder settings. codec: 'LC3', 'LC3plus' or 'LC3plus HR'; octets: frame size after frame().
   // For another codec, give any codec name and add decode(frames, cfg) to the extension:
   // frames is one Uint8Array per frame (null when lost); return { pcm: Float32Array mono -1..1, bad: concealed count }.
+  // codec() can also return decode, to pick the decoder per stream (decode: undefined uses the built-in LC3 decoder).
   codec: () => ({ codec: 'LC3plus', sampleRate: 16000, frameUs: 5000, octets: 20, reason: 'Why these settings.' }),
 
   // The codec frame inside one SDU (Uint8Array). Bytes outside it are skipped.
