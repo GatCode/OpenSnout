@@ -44,3 +44,25 @@ Live capture runs the app binary as `opensnout --capture-server`: no window, one
 ```bash
 claude mcp add opensnout -e OPENSNOUT_CAPTURE=1 -- node /path/to/OpenSnout/mcp/opensnout-mcp.mjs
 ```
+
+## Use the sniffer from another computer
+
+The boards send 16 MS/s of samples each, so the computer that runs the capture must be on their wired network. Another computer, for example a small dev server, can still use them: it runs the MCP server on the capture computer over SSH. An SSH key with a forced command can only start the MCP server. It gets no shell, no port forwarding and no file access outside `OPENSNOUT_ROOTS`.
+
+On the capture computer (a Mac in this example):
+
+1. Turn on Remote Login: System Settings > General > Sharing > Remote Login. Allow only your user.
+2. Make a folder for traces, for example `mkdir ~/OpenSnoutRemote`. Keep it empty of other files: the remote side can read and write traces there.
+3. Add the other computer's public key to `~/.ssh/authorized_keys` as one line, with absolute paths (`which node` gives the node path):
+
+```text
+command="OPENSNOUT_CAPTURE=1 OPENSNOUT_ROOTS=/Users/you/OpenSnoutRemote /opt/homebrew/bin/node /Users/you/OpenSnout/mcp/opensnout-mcp.mjs",restrict ssh-ed25519 AAAA... devserver
+```
+
+On the other computer, add the server to Claude Code. SSH runs the forced command whatever command the client asks for:
+
+```bash
+claude mcp add opensnout -- ssh -T -i ~/.ssh/opensnout you@capture-mac
+```
+
+Use the capture computer's Tailscale name or its LAN address for `capture-mac`. The agent then calls `capture_find_boards`, `capture_start`, `capture_status`, `list_items`, `capture_stop` and `save_trace` as on the capture computer. `save_trace` paths are paths on the capture computer, inside `OPENSNOUT_ROOTS`. Closing the MCP connection stops a running capture.
