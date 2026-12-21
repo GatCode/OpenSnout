@@ -45,11 +45,11 @@
     <details id="capSetup">
       <summary>Set up a new board</summary>
       <ol>
-        <li><b>Install the firmware.</b> Connect the board's <i>UART</i> USB port to this Mac, then choose it here. OpenSnout downloads the esp-sdr streaming firmware from espargos.net and installs it.
+        <li><b>Install the firmware.</b> Connect the board's <i>UART</i> USB port to this Mac, then choose it here. OpenSnout installs the esp-sdr streaming firmware.
           <div class="cap-row"><select id="capPort"></select> <button type="button" id="capPorts" title="Look for boards again">↻</button> <button type="button" id="capFlash">Install Firmware</button></div>
           <progress id="capProg" max="1" value="0" hidden></progress>
           <p id="capFlashMsg" class="muted"></p></li>
-        <li><b>Connect Ethernet.</b> Connect the board's Ethernet port to a gigabit router or switch, which gives the board its address. USB can stay connected to power the board. Connected straight to a USB Ethernet adapter on this Mac instead? Nothing gives the board an address until you open System Settings › General › Sharing, click ⓘ next to Internet Sharing, share from Wi-Fi to every adapter with a board, turn Internet Sharing on and reset the boards. They then get 192.168.2.x addresses.</li>
+        <li><b>Connect Ethernet.</b> Connect the board to a gigabit router or switch, or straight to a gigabit Ethernet adapter on this computer. On a direct cable, the board sets up the addresses itself in about 30 seconds. USB can stay connected to power the board.</li>
         <li><b>Click Find Boards.</b> The board shows up in the list above.</li>
       </ol>
     </details>

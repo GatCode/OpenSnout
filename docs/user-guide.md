@@ -46,22 +46,18 @@ When the BASE does not match the traffic (for example, LC3 10 ms / 40 bytes decl
 
 The desktop app captures live from one or two ESP32-S31 Function-CoreBoards running the `esp32s31-stream` firmware from [esp-sdr](https://github.com/ESPARGOS/esp-sdr). Each board streams 40 MSa/s of I/Q over gigabit Ethernet. One board covers 2402–2440 MHz, which includes advertising channels 37 and 38. A second board covers 2442–2480 MHz, so two boards cover all 40 channels at once and need no channel hopping.
 
-1. **Install the firmware.** Click **Live Capture…** and open **Set up a new board**. Connect the board's UART USB port and pick it from the list, then click **Install Firmware**. OpenSnout downloads the firmware from espargos.net, checks its SHA-256, and writes it with espflash. Repeat this for the second board.
-2. **Connect Ethernet.** Each board gets its address by DHCP, from a router, a switch with a DHCP server, or macOS Internet Sharing on a USB Ethernet adapter. Every link on the path must be gigabit.
+1. **Install the firmware.** Click **Live Capture…** and open **Set up a new board**. Connect the board's UART USB port and pick it from the list, then click **Install Firmware**. OpenSnout includes the [firmware](../app/firmware/README.md), checks its SHA-256, and writes it with espflash. Repeat this for the second board.
+2. **Connect Ethernet.** Connect each board to a router or switch, or straight to a gigabit Ethernet adapter on your computer. Every link on the path must be gigabit.
 3. **Find the boards.** **Find Boards** checks every address in the /24 networks this Mac is on. You can also type an address, which the board prints in its UART log. OpenSnout remembers the boards for the next capture. **Find Boards** also refreshes the list: it drops saved boards that no longer answer.
 4. **Capture.** Click **Start Capture**. The list fills while you capture, and scrolling to the end follows new packets. **Stop Capture** decodes the capture, audio included, like an opened trace. **Save Trace…** keeps it (see [Saving and sharing](#saving-and-sharing)).
 
-### Boards plugged straight into a Mac
+### Boards plugged straight into your computer
 
-With each board on its own USB Ethernet adapter and no router, nothing hands out addresses. macOS then gives the adapter a 169.254.x.x address, which **Find Boards** does not scan, and the board has no address at all. Let macOS hand out addresses:
+A board first asks for an address by DHCP. If nobody answers within 10 seconds, it takes an address such as `10.123.95.1` and gives your computer one in the same network. This takes about 30 seconds after the board starts. Each board has its own network, and your internet connection stays as it is.
 
-1. Open System Settings › General › Sharing and click ⓘ next to **Internet Sharing**.
-2. Set **Share your connection from** to Wi-Fi (or any other connection the Mac has).
-3. Under **To devices using**, tick every adapter that has a board on it.
-4. Click **Done** and turn **Internet Sharing** on. The switch itself must be on: ticking the adapters is not enough.
-5. Reset both boards, or unplug and replug them, so they ask for an address again.
+This needs the firmware that comes with OpenSnout 0.1.1 or later. If you installed a board before, click **Install Firmware** again.
 
-The Mac becomes 192.168.2.1 and the boards get 192.168.2.x, which **Find Boards** scans. Use gigabit adapters: each board streams about 670 Mbit/s. The status bar shows, per board, the share of samples lost on the network and the share this computer had to drop because it fell behind; with both boards it should stay at "streaming". While you capture, the list, the timing view and the Audio tab show the last minute, so a long capture stays responsive. Stop Capture opens all of it, and Save during a capture saves everything so far. If a board stops sending samples, the status bar says so. If the decoder fails, it starts afresh and the status bar counts the restarts. Details go to `~/Library/Logs/OpenSnout.log`.
+Use gigabit adapters: each board streams about 670 Mbit/s. The status bar shows, per board, the share of samples lost on the network and the share this computer had to drop because it fell behind; with both boards it should stay at "streaming". While you capture, the list, the timing view and the Audio tab show the last minute, so a long capture stays responsive. Stop Capture opens all of it, and Save during a capture saves everything so far. If a board stops sending samples, the status bar says so. If the decoder fails, it starts afresh and the status bar counts the restarts. Details go to `~/Library/Logs/OpenSnout.log`.
 
 Each board counts samples on its own crystal. OpenSnout maps every board's sample count to the computer's clock through the earliest-arriving datagrams, so packets from the two boards line up within a few microseconds. A board hears what reaches its antenna: 2.4 GHz Wi-Fi near the boards collides with packets, and a frame with no good copy is concealed. Two copies per event (NSE = 2) hide most single losses. The boards run at a fixed gain of 50: their AGC watches all 40 MHz and steps the gain when any packet starts, which corrupts the tail of a packet already on air. If a strong transmitter sits right next to a board, set `OPENSNOUT_GAIN` (0 to 71) before starting OpenSnout.
 

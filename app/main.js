@@ -1233,7 +1233,7 @@ window.addEventListener('drop', async e => {
 const LIVE_WINDOW_PS = 60e12;
 const cap = { on: false, boards: [], packets: [], sent: new Set(), stats: [], timer: 0, name: '', lastN: 0, lastT: 0 };
 S.live = null;
-const FIRMWARE = 'https://espargos.net/espsdr/app/firmware/';
+const FIRMWARE = 'firmware/';
 const capMsg = t => { $('capMsg').textContent = t; };
 
 async function checkBoard(addr) {
@@ -1278,17 +1278,14 @@ async function installFirmware() {
   $('capProg').hidden = false; $('capProg').value = 0;
   let timer = 0;
   try {
-    msg('Downloading firmware…');
-    const man = await (await fetch(`${FIRMWARE}manifest.json`, { cache: 'no-store' })).json();
-    const v = man.variants?.['esp32s31-stream'];
-    if (!v) throw new Error('the download has no ESP32-S31 streaming firmware');
+    const v = await (await fetch(`${FIRMWARE}manifest.json`)).json();
     const parts = [];
     for (const p of v.parts) {
-      const r = await fetch(`${FIRMWARE}esp32s31-stream/${p.name}`, { cache: 'no-store' });
+      const r = await fetch(`${FIRMWARE}${p.name}`);
       if (!r.ok) throw new Error(`${p.name}: HTTP ${r.status}`);
       const b = new Uint8Array(await r.arrayBuffer());
       const sha = crypto.subtle ? hex(new Uint8Array(await crypto.subtle.digest('SHA-256', b))).replace(/ /g, '').toLowerCase() : p.sha256;
-      if (b.length !== p.size || sha !== p.sha256) throw new Error(`${p.name} did not download intact. Try again.`);
+      if (b.length !== p.size || sha !== p.sha256) throw new Error(`${p.name} is damaged. Install OpenSnout again.`);
       parts.push([p.offset, b]);
     }
     const body = new Uint8Array(parts.reduce((n, [, b]) => n + b.length, 0));
@@ -1437,7 +1434,7 @@ if (native) {
     addBoards(found.map(b => ({ ...b, ok: true })));
     const gone = dropped ? ` Removed ${dropped} that did not answer.` : '';
     capMsg(cap.boards.length ? `${cap.boards.length} board${cap.boards.length === 1 ? '' : 's'} ready.${gone}`
-      : 'No boards found. Check that each board is on Ethernet and this Mac is on the same network, or type the address shown in the board\'s log. Boards plugged straight into this Mac need Internet Sharing: see Set up a new board.');
+      : 'No boards found. Check that each board is on Ethernet and this Mac is on the same network, or type the address shown in the board\'s log. A board plugged straight into this computer needs about 30 seconds and the firmware from Set up a new board.');
     $('capFind').disabled = false;
   });
   const addTyped = async () => {

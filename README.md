@@ -159,7 +159,7 @@ OpenSnout uses the work of these projects. Thank you.
 | Project | Used for | Licence | Included in OpenSnout? |
 | --- | --- | --- | --- |
 | [liblc3](https://github.com/google/liblc3) (Google) | LC3 and LC3plus audio decoder, compiled to WebAssembly | Apache-2.0 | Yes: source in `vendor/liblc3` with its licence, binary in `app/wasm/lc3.wasm` |
-| [esp-sdr](https://github.com/ESPARGOS/esp-sdr) (ESPARGOS) | The `esp32s31-stream` firmware that turns an ESP32-S31 into an I/Q receiver | GPL-3.0 | No. OpenSnout downloads the firmware from espargos.net when you install it, and talks to the board over the network. |
+| [esp-sdr](https://github.com/ESPARGOS/esp-sdr) (ESPARGOS) | The `esp32s31-stream` firmware that turns an ESP32-S31 into an I/Q receiver | GPL-3.0 | Yes, as separate firmware files with a small change: see [app/firmware](app/firmware/README.md). OpenSnout writes them to the board and talks to it over the network. |
 | [SoapyESPSDR](https://github.com/ESPARGOS/SoapyESPSDR) (ESPARGOS) | Reference for the board's control and streaming protocol | GPL-3.0 | No |
 | [espflash](https://github.com/esp-rs/espflash) | Writes the firmware to the board over USB | MIT or Apache-2.0 | Yes, as a Rust library |
 | [Tauri](https://tauri.app) and its dialog plugin | Desktop app shell, file dialogs | MIT or Apache-2.0 | Yes, as Rust libraries |

@@ -1,6 +1,6 @@
 [package]
 name = "opensnout"
-version = "0.1.0"
+version = "0.1.1"
 description = "Bluetooth LE analyzer"
 license = "Apache-2.0"
 edition = "2021"
