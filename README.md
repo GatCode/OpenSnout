@@ -62,8 +62,8 @@ Write one in the app's **Extensions** window. Your code can stay private. Start 
 | Ellisys CSV, XML and TXT exports | Yes, with fewer details than `.btt` |
 | OpenSnout live capture (`.txt`) | Yes |
 | BabbleSim simulation | Possible, not tested: convert the results with BabbleSim's `convert_results_to_ellisys` script, then open the output |
-| `.pcap` / `.pcapng` with Bluetooth LE link type 256 | Yes. nRF Sniffer captures (link type 272) and HCI logs do not open. |
-| Frontline `.cfa`, Nordic nRF Sniffer (link type 272) | Not yet |
+| `.pcap` / `.pcapng` with Bluetooth LE link type 256 | Yes |
+| Frontline `.cfa`, Nordic nRF Sniffer (link type 272), HCI logs | Not yet |
 
 ## What it runs on
 
@@ -139,7 +139,7 @@ For live capture, build the desktop app first (see above). Then start the server
 claude mcp add opensnout -e OPENSNOUT_CAPTURE=1 -- node /path/to/OpenSnout/mcp/opensnout-mcp.mjs
 ```
 
-The server reads and writes files only in your home folder. [docs/mcp.md](docs/mcp.md) lists the tools and the settings that change this.
+By default, the server's tools open and save files only in your home folder. Extensions you load run with your user's rights. [docs/mcp.md](docs/mcp.md) lists the tools and safety settings.
 
 ## Documentation
 
@@ -166,6 +166,7 @@ OpenSnout uses the work of these projects. Thank you.
 | [cpal](https://github.com/RustAudio/cpal) | Audio output in the desktop app | Apache-2.0 | Yes, as a Rust library |
 | [RustFFT](https://github.com/ejmahler/RustFFT) | FFT in the live-capture receiver | MIT or Apache-2.0 | Yes, as a Rust library |
 | [serialport-rs](https://github.com/serialport/serialport-rs) | USB serial ports for firmware install | MPL-2.0 | Yes, as an unchanged Rust library |
-| [serde_json](https://github.com/serde-rs/json), [libc](https://github.com/rust-lang/libc), [percent-encoding](https://github.com/servo/rust-url) | JSON, system calls, URL encoding | MIT or Apache-2.0 | Yes, as Rust libraries |
+| [serde_json](https://github.com/serde-rs/json), [socket2](https://github.com/rust-lang/socket2), [percent-encoding](https://github.com/servo/rust-url) | JSON, network sockets, URL encoding | MIT or Apache-2.0 | Yes, as Rust libraries |
+| [if-addrs](https://github.com/messense/if-addrs) | Lists the computer's network addresses to find boards | MIT or BSD-3-Clause | Yes, as a Rust library |
 
-`cargo tree` in `src-tauri` lists all indirect Rust dependencies. Their licences are permissive (MIT, Apache-2.0, BSD, Zlib, Unicode, MPL-2.0).
+`cargo tree` in `src-tauri` lists all indirect Rust dependencies. Most licences are permissive (such as MIT, Apache-2.0, BSD, Zlib and Unicode). A few are MPL-2.0, which has a file-level copyleft.

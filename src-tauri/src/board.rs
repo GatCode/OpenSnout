@@ -2,7 +2,7 @@ use crate::sniff::{Packet, Receiver, Watch, FS};
 use serde_json::{json, Value};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -24,7 +24,7 @@ const STATUS_TIMEOUT: Duration = Duration::from_millis(800);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(400);
 const UDP_POLL_TIMEOUT: Duration = Duration::from_millis(200);
 const SCAN_WORKERS: usize = 128;
-const RECEIVE_BUFFER_SIZES_MB: [libc::c_int; 4] = [32, 16, 8, 4];
+const RECEIVE_BUFFER_SIZES_MB: [usize; 4] = [32, 16, 8, 4];
 const NOT_A_RECEIVER: &str = "not an esp-sdr streaming receiver";
 
 fn sock_addr(addr: &str) -> Result<SocketAddr, String> {
@@ -95,32 +95,14 @@ pub fn status(addr: &str) -> Result<Value, String> {
     Ok(v)
 }
 
-fn interfaces() -> Vec<(Ipv4Addr, Ipv4Addr)> {
-    let mut out = vec![];
-    unsafe {
-        let mut ifa: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut ifa) != 0 {
-            return out;
-        }
-        let mut p = ifa;
-        while !p.is_null() {
-            let a = (*p).ifa_addr;
-            let m = (*p).ifa_netmask;
-            if !a.is_null() && !m.is_null() && (*a).sa_family as i32 == libc::AF_INET {
-                let ip = Ipv4Addr::from(u32::from_be((*(a as *const libc::sockaddr_in)).sin_addr.s_addr));
-                let mask = Ipv4Addr::from(u32::from_be((*(m as *const libc::sockaddr_in)).sin_addr.s_addr));
-                out.push((ip, mask));
-            }
-            p = (*p).ifa_next;
-        }
-        libc::freeifaddrs(ifa);
-    }
-    out
+fn interfaces() -> Vec<Ipv4Addr> {
+    let all = if_addrs::get_if_addrs().unwrap_or_default();
+    all.into_iter().filter_map(|i| if let IpAddr::V4(ip) = i.ip() { Some(ip) } else { None }).collect()
 }
 
 pub fn discover() -> Vec<Value> {
     let mut hosts = vec![];
-    for (ip, _) in interfaces() {
+    for ip in interfaces() {
         if !ip.is_private() {
             continue;
         }
@@ -223,19 +205,9 @@ impl Drop for Capture {
 }
 
 fn enlarge_receive_buffer(sock: &UdpSocket) {
-    use std::os::fd::AsRawFd;
+    let sock = socket2::SockRef::from(sock);
     for mb in RECEIVE_BUFFER_SIZES_MB {
-        let n: libc::c_int = mb << 20;
-        let r = unsafe {
-            libc::setsockopt(
-                sock.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_RCVBUF,
-                &n as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&n) as libc::socklen_t,
-            )
-        };
-        if r == 0 {
+        if sock.set_recv_buffer_size(mb << 20).is_ok() {
             return;
         }
     }

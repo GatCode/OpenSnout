@@ -47,7 +47,7 @@ claude mcp add opensnout -e OPENSNOUT_CAPTURE=1 -- node /path/to/OpenSnout/mcp/o
 
 ## Use the sniffer from another computer
 
-The boards send 16 MS/s of samples each, so the computer that runs the capture must be on their wired network. Another computer, for example a small dev server, can still use them: it runs the MCP server on the capture computer over SSH. An SSH key with a forced command can only start the MCP server. It gets no shell, no port forwarding and no file access outside `OPENSNOUT_ROOTS`.
+The boards send 40 MSa/s of samples each, so the computer that runs the capture must be on their wired network. Another computer, for example a small dev server, can still use them: it runs the MCP server on the capture computer over SSH. An SSH key with a forced command can only start the MCP server. It gets no shell and no port forwarding, and the tools open and save files only in `OPENSNOUT_ROOTS`. This holds only while that folder contains no scripts (see step 2).
 
 On the capture computer (a Mac in this example):
 

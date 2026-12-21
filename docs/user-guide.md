@@ -22,7 +22,7 @@ python3 -m http.server 8770 -d app
 
 Open http://localhost:8770 in any browser on macOS, Windows or Linux. The page has to be served over http: browsers do not load WebAssembly from `file://`.
 
-Either way, drop a trace file on the window or use **Open trace…**. OpenSnout opens `.snout`, Ellisys `.btt`, and `.pcap` or `.pcapng` captures with Bluetooth LE link type 256. Captures with an absolute clock (Wireshark) start at 0 s.
+Either way, drop a trace file on the window or use **Open trace…**. OpenSnout opens `.snout`, Ellisys `.btt`, and `.pcap` or `.pcapng` captures with Bluetooth LE link type 256. Captures with an absolute clock start at 0 s.
 
 ## Packet exports (CSV, XML, TXT)
 
@@ -70,7 +70,7 @@ The receiver (`src-tauri/src/sniff.rs`) splits each 40 MHz stream into 1 MHz bin
 Limits:
 - LE Coded PHY is not decoded.
 - A connection that was already running when the capture started stays unseen, because its access address never appears on air.
-- The two boards are aligned in time only by when their first samples arrive, to within about a millisecond.
+- The two boards share no clock. OpenSnout aligns them in software, to within a few microseconds.
 - The firmware is marked experimental upstream, and its control interface has no authentication. Use it only on a network you trust.
 
 To try it without hardware, run a fake board and add `127.0.0.1:8081` in the dialog. It sends noise plus an ADV_IND on each advertising channel in its band, ten times a second:
