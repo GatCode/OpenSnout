@@ -2,6 +2,7 @@ pub mod board;
 mod flash;
 mod player;
 pub mod sniff;
+mod usb;
 
 use player::{Cmd, Player};
 use std::sync::{atomic::Ordering::Relaxed, Arc, Mutex, PoisonError};

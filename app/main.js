@@ -1234,6 +1234,7 @@ const LIVE_WINDOW_PS = 60e12;
 const cap = { on: false, boards: [], packets: [], sent: new Set(), stats: [], timer: 0, name: '', lastN: 0, lastT: 0 };
 S.live = null;
 const FIRMWARE = 'firmware/';
+const USB2_HINT = 'USB 2 connection, too slow: use a USB 3 port, hub and cable';
 const capMsg = t => { $('capMsg').textContent = t; };
 
 async function checkBoard(addr) {
@@ -1247,7 +1248,8 @@ function renderBoards() {
     const role = !b.ok ? (b.error === 'Checking…' ? 'Checking…' : `<span class="bad">Not answering (${esc(b.error)})</span>`)
       : band ? `${band.name}: ${band.range}, ${band.channels}` : 'Not used: two boards already hear the whole band';
     const link = !b.ok ? '' : b.ethernet_mbps >= 1000 ? ` · ${esc(b.ethernet_mbps)} Mbit/s` : ` · <span class="bad">${esc(b.ethernet_mbps || 'no')} Mbit/s link, needs gigabit</span>`;
-    return `<div class="cap-board"><div><b>${esc(b.addr)}</b>${b.fake ? ' <span class="muted">(test board)</span>' : ''}<small>${role}${link}</small></div>` +
+    const usb = b.ok && b.usb2 ? ` · <span class="bad">${USB2_HINT}</span>` : '';
+    return `<div class="cap-board"><div><b>${esc(b.addr)}</b>${b.fake ? ' <span class="muted">(test board)</span>' : ''}<small>${role}${link}${usb}</small></div>` +
       `<button type="button" data-rm="${esc(b.addr)}">Remove</button></div>`;
   };
   $('capBoards').innerHTML = cap.boards.length ? [...ok, ...cap.boards.filter(b => !b.ok)].map(b => row(b, ok.indexOf(b))).join('') : '<p class="muted">No boards yet.</p>';
@@ -1326,7 +1328,7 @@ function liveStatus() {
     if (now - seen.at > 3000) return `${b.addr}: NO SAMPLES for ${Math.round((now - seen.at) / 1000)} s`;
     const all = b.lost + b.overruns + b.datagrams, lost = b.lost / all, behind = b.overruns / all;
     const restarts = b.restarts ? `, decoder restarted ${b.restarts}×` : '';
-    const state = [lost > 0.001 && `${(lost * 100).toFixed(1)}% of samples lost on the network`, behind > 0.001 && `${(behind * 100).toFixed(1)}% dropped, this computer is too slow`].filter(Boolean).join(', ');
+    const state = [lost > 0.001 && `${(lost * 100).toFixed(1)}% of samples lost on the network${cap.boards.find(x => x.addr === b.addr)?.usb2 ? ` (${USB2_HINT})` : ''}`, behind > 0.001 && `${(behind * 100).toFixed(1)}% dropped, this computer is too slow`].filter(Boolean).join(', ');
     return `${b.addr}: ${state || 'streaming'}${restarts}`;
   };
   const span = n ? (cap.packets[n - 1].t - cap.packets[0].t) : 0;

@@ -18,10 +18,16 @@ const BLOCK_DATAGRAMS: usize = 128;
 // Blocks waiting for the DSP: 64 blocks hold about 140 ms.
 const QUEUE_BLOCKS: usize = 64;
 const HTTP_PORT: u16 = 80;
+/// The port the board sends its samples from
+const STREAM_PORT: u16 = 54609;
+const KNOCK_INTERVAL: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 const STATUS_TIMEOUT: Duration = Duration::from_millis(800);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(400);
+const REPLY_TIMEOUT: Duration = Duration::from_secs(1);
+const FIRST_SAMPLES_TIMEOUT: Duration = Duration::from_secs(3);
+const STOP_ATTEMPTS: usize = 3;
 const UDP_POLL_TIMEOUT: Duration = Duration::from_millis(200);
 const SCAN_WORKERS: usize = 128;
 const RECEIVE_BUFFER_SIZES_MB: [usize; 4] = [32, 16, 8, 4];
@@ -33,9 +39,13 @@ fn sock_addr(addr: &str) -> Result<SocketAddr, String> {
 }
 
 pub fn request(addr: &str, body: &Value, timeout: Duration) -> Result<Value, String> {
+    exchange(addr, body, timeout, IO_TIMEOUT)
+}
+
+fn exchange(addr: &str, body: &Value, timeout: Duration, reply_timeout: Duration) -> Result<Value, String> {
     let sa = sock_addr(addr)?;
     let mut s = TcpStream::connect_timeout(&sa, timeout).map_err(|e| e.to_string())?;
-    s.set_read_timeout(Some(IO_TIMEOUT)).ok();
+    s.set_read_timeout(Some(reply_timeout)).ok();
     s.set_write_timeout(Some(IO_TIMEOUT)).ok();
     let b = body.to_string();
     write!(
@@ -92,7 +102,43 @@ pub fn status(addr: &str) -> Result<Value, String> {
         return Err(NOT_A_RECEIVER.into());
     }
     v["addr"] = json!(addr);
+    if let IpAddr::V4(ip) = sock_addr(addr)?.ip() {
+        v["usb2"] = json!(crate::usb::is_usb2(ip));
+    }
     Ok(v)
+}
+
+/// Tries again, because a board left streaming floods the link and starves the next request.
+fn stop_board(addr: &str) {
+    for _ in 0..STOP_ATTEMPTS {
+        if exchange(addr, &json!({"op": "stop"}), CONTROL_TIMEOUT, REPLY_TIMEOUT).is_ok() {
+            return;
+        }
+    }
+}
+
+/// Firewalls let samples in as answers once this computer has sent something to where they come from.
+/// The board ignores it, but may report the port as closed: see ConnectionReset in `receive`.
+fn knock(addr: &str, sock: &UdpSocket) {
+    if let Ok(mut board) = sock_addr(addr) {
+        board.set_port(STREAM_PORT);
+        sock.send_to(&[0], board).ok();
+    }
+}
+
+/// The reply to "start" shares the link with the full sample stream and can get lost, so arriving samples count as an answer too.
+fn start_board(addr: &str, sock: &UdpSocket) -> Result<(), String> {
+    let port = sock.local_addr().map_err(|e| e.to_string())?.port();
+    knock(addr, sock);
+    let Err(e) = exchange(addr, &json!({"op": "start", "port": port}), CONTROL_TIMEOUT, REPLY_TIMEOUT) else { return Ok(()) };
+    let mut buf = [0u8; 2048];
+    let deadline = Instant::now() + FIRST_SAMPLES_TIMEOUT;
+    while Instant::now() < deadline {
+        if sock.peek(&mut buf).is_ok_and(|n| parse_header(&buf[..n]).is_some()) {
+            return Ok(());
+        }
+    }
+    Err(format!("{addr} did not start streaming: {e}"))
 }
 
 fn interfaces() -> Vec<Ipv4Addr> {
@@ -170,21 +216,29 @@ impl Capture {
         }));
         let t0 = Instant::now();
         let mut capture = Capture { stop, shared, watch, threads: vec![] };
+        // Fixed gain, not AGC: the AGC watches all 40 MHz and steps the gain when another packet starts, which breaks the packet on air.
+        let gain =
+            std::env::var("OPENSNOUT_GAIN").ok().and_then(|g| g.parse::<u32>().ok()).filter(|g| *g <= MAX_GAIN).unwrap_or(FIXED_GAIN);
+        // Every board is set up before the first one streams: a stream fills the link the other requests may share.
+        for (addr, _) in &boards {
+            stop_board(addr);
+        }
+        for (addr, center) in &boards {
+            request(
+                addr,
+                &json!({"op": "configure", "frequency": *center as u64 * 1_000_000, "rate": SAMPLE_RATE, "agc": 0, "gain": gain, "bandwidth": 0}),
+                CONTROL_TIMEOUT,
+            )
+            .map_err(|e| format!("{addr} did not accept its settings: {e}"))?;
+        }
         for (i, (addr, center)) in boards.into_iter().enumerate() {
             let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
             enlarge_receive_buffer(&sock);
-            sock.set_read_timeout(Some(UDP_POLL_TIMEOUT)).ok();
-            let port = sock.local_addr().map_err(|e| e.to_string())?.port();
-            request(&addr, &json!({"op": "stop"}), CONTROL_TIMEOUT).ok();
-            // Fixed gain, not AGC: the AGC watches all 40 MHz and steps the gain when another packet starts, which breaks the packet on air.
-            let gain =
-                std::env::var("OPENSNOUT_GAIN").ok().and_then(|g| g.parse::<u32>().ok()).filter(|g| *g <= MAX_GAIN).unwrap_or(FIXED_GAIN);
-            request(
-                &addr,
-                &json!({"op": "configure", "frequency": center as u64 * 1_000_000, "rate": SAMPLE_RATE, "agc": 0, "gain": gain, "bandwidth": 0}),
-                CONTROL_TIMEOUT,
-            )?;
-            request(&addr, &json!({"op": "start", "port": port}), CONTROL_TIMEOUT)?;
+            sock.set_read_timeout(Some(UDP_POLL_TIMEOUT)).map_err(|e| e.to_string())?;
+            if let Err(e) = start_board(&addr, &sock) {
+                stop_board(&addr);
+                return Err(e);
+            }
             let (tx, rx) = sync_channel(QUEUE_BLOCKS);
             let (stop, shared, watch) = (capture.stop.clone(), capture.shared.clone(), capture.watch.clone());
             let decoder_shared = shared.clone();
@@ -310,7 +364,12 @@ fn receive(i: usize, addr: &str, sock: UdpSocket, t0: Instant, stop: &AtomicBool
         *block = Some(next);
         true
     };
+    let mut knocked = Instant::now();
     while !stop.load(Relaxed) {
+        if knocked.elapsed() >= KNOCK_INTERVAL {
+            knock(addr, &sock);
+            knocked = Instant::now();
+        }
         let n = match sock.recv(&mut buf) {
             Ok(n) => n,
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
@@ -320,6 +379,8 @@ fn receive(i: usize, addr: &str, sock: UdpSocket, t0: Instant, stop: &AtomicBool
                 }
                 continue;
             }
+            // Windows reports the answer to a knock on the next receive.
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
             Err(e) => {
                 set_err(e.to_string());
                 break;
@@ -360,7 +421,7 @@ fn receive(i: usize, addr: &str, sock: UdpSocket, t0: Instant, stop: &AtomicBool
             break;
         }
     }
-    request(addr, &json!({"op": "stop"}), CONTROL_TIMEOUT).ok();
+    stop_board(addr);
 }
 
 /// Receiver gain in the board's steps (0 to gain_max 71); OPENSNOUT_GAIN overrides it.
@@ -424,6 +485,71 @@ mod tests {
             c.arrived(1e12 + end as f64 * 1e12 / FS + floor_ps + jitter + stall, end);
         }
         assert!((c.offset_ps() - (1e12 + floor_ps)).abs() < 1e6, "offset {} µs from the floor", (c.offset_ps() - 1e12 - floor_ps) / 1e6);
+    }
+
+    /// A board that never answers "start", and streams only if told to. Returns its address and the operations it received.
+    fn silent_board(streams: bool) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let ops = Arc::new(Mutex::new(vec![]));
+        let log = ops.clone();
+        std::thread::spawn(move || {
+            let mut unanswered = vec![];
+            for mut c in listener.incoming().flatten() {
+                let (mut request, mut buf) = (vec![], [0u8; 1024]);
+                let body = loop {
+                    let n = c.read(&mut buf).unwrap();
+                    request.extend_from_slice(&buf[..n]);
+                    if let Some((_, body)) = http_body(&request) {
+                        break serde_json::from_slice::<Value>(&body).unwrap();
+                    }
+                };
+                log.lock().unwrap().push(body["op"].as_str().unwrap().to_string());
+                if body["op"] != "start" {
+                    write!(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{{}}").unwrap();
+                    continue;
+                }
+                if streams {
+                    let mut d = vec![0u8; DATAGRAM_HEADER_LEN + 2 * SAMPLES_PER_DATAGRAM as usize];
+                    d[..4].copy_from_slice(DATAGRAM_MAGIC);
+                    d[12..16].copy_from_slice(&SAMPLE_RATE.to_le_bytes());
+                    let to = ("127.0.0.1", body["port"].as_u64().unwrap() as u16);
+                    UdpSocket::bind("127.0.0.1:0").unwrap().send_to(&d, to).unwrap();
+                }
+                unanswered.push(c);
+            }
+        });
+        (addr, ops)
+    }
+
+    #[test]
+    fn knocks_where_the_samples_come_from() {
+        let board = UdpSocket::bind(("127.0.0.1", STREAM_PORT)).unwrap();
+        board.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let sock = UdpSocket::bind("0.0.0.0:0").unwrap();
+        knock("127.0.0.1", &sock);
+        let (_, from) = board.recv_from(&mut [0u8; 8]).unwrap();
+        assert_eq!(from.port(), sock.local_addr().unwrap().port());
+    }
+
+    #[test]
+    fn samples_count_as_the_answer_to_start() {
+        let (a, b) = (silent_board(true), silent_board(true));
+        let capture = Capture::start(vec![(a.0, 2421), (b.0, 2461)], crate::sniff::new_watch()).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(capture.shared.lock().unwrap().boards.iter().all(|b| b.datagrams == 1));
+        drop(capture);
+        for ops in [a.1, b.1] {
+            assert_eq!(*ops.lock().unwrap(), ["stop", "configure", "start", "stop"]);
+        }
+    }
+
+    #[test]
+    fn a_board_that_fails_to_start_is_stopped() {
+        let (addr, ops) = silent_board(false);
+        let e = Capture::start(vec![(addr.clone(), 2421)], crate::sniff::new_watch()).err().unwrap();
+        assert!(e.starts_with(&format!("{addr} did not start streaming")), "{e}");
+        assert_eq!(*ops.lock().unwrap(), ["stop", "configure", "start", "stop"]);
     }
 
     #[test]

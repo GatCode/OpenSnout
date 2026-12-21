@@ -1,6 +1,6 @@
 [package]
 name = "opensnout"
-version = "0.1.1"
+version = "0.1.2"
 description = "Bluetooth LE analyzer"
 license = "Apache-2.0"
 edition = "2021"
@@ -24,6 +24,10 @@ serde_json = "1"
 serialport = "4"
 if-addrs = "0.13"
 socket2 = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+nusb = "0.2"
+winreg = "0.56"
 
 # Live capture needs about 40 MSa/s per board: unoptimized, the receiver manages under 3 MSa/s, so `tauri dev` is optimized too.
 [profile.dev.package.opensnout]

@@ -93,9 +93,11 @@ For qualification, range or coexistence tests, use a professional analyzer.
 
 ## Install
 
-There is no prebuilt release yet.
+Download the installer for macOS (Apple silicon), Windows or Linux from [Releases](https://github.com/GatCode/OpenSnout/releases).
 
-### Desktop app (macOS)
+On macOS, the first start is blocked because the app is not notarized by Apple. To allow it, open System Settings › Privacy & Security and click **Open Anyway**.
+
+### Build the desktop app (macOS)
 
 You need [Node.js](https://nodejs.org) 20 or newer, [Rust](https://rustup.rs) (stable) and the Xcode Command Line Tools (`xcode-select --install`).
 
@@ -114,6 +116,10 @@ open src-tauri/target/release/bundle/macos/OpenSnout.app
 ```
 
 To connect the boards for live capture, follow [Live capture](docs/user-guide.md#live-capture-esp32-s31) in the user guide.
+
+If the boards connect through USB adapters, use USB 3 ports, hubs and cables: USB 2 is too slow. OpenSnout warns you if it finds a USB 2 connection.
+
+**Windows:** Windows Firewall can block the samples from the boards. If the status bar says "no samples yet" or "NO SAMPLES", leave the firewall on and allow OpenSnout on private and public networks in its settings.
 
 ### Browser version
 
@@ -167,6 +173,7 @@ OpenSnout uses the work of these projects. Thank you.
 | [RustFFT](https://github.com/ejmahler/RustFFT) | FFT in the live-capture receiver | MIT or Apache-2.0 | Yes, as a Rust library |
 | [serialport-rs](https://github.com/serialport/serialport-rs) | USB serial ports for firmware install | MPL-2.0 | Yes, as an unchanged Rust library |
 | [serde_json](https://github.com/serde-rs/json), [socket2](https://github.com/rust-lang/socket2), [percent-encoding](https://github.com/servo/rust-url) | JSON, network sockets, URL encoding | MIT or Apache-2.0 | Yes, as Rust libraries |
+| [nusb](https://github.com/kevinmehall/nusb), [winreg](https://github.com/gentoo90/winreg-rs) | Find USB 2 connections on Windows | MIT or Apache-2.0; MIT | Yes, as Rust libraries, on Windows only |
 | [if-addrs](https://github.com/messense/if-addrs) | Lists the computer's network addresses to find boards | MIT or BSD-3-Clause | Yes, as a Rust library |
 
 `cargo tree` in `src-tauri` lists all indirect Rust dependencies. Most licences are permissive (such as MIT, Apache-2.0, BSD, Zlib and Unicode). A few are MPL-2.0, which has a file-level copyleft.
