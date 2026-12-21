@@ -52,12 +52,14 @@ The boards send 16 MS/s of samples each, so the computer that runs the capture m
 On the capture computer (a Mac in this example):
 
 1. Turn on Remote Login: System Settings > General > Sharing > Remote Login. Allow only your user.
-2. Make a folder for traces, for example `mkdir ~/OpenSnoutRemote`. Keep it empty of other files: the remote side can read and write traces there.
+2. Make a folder for traces, for example `mkdir ~/OpenSnoutRemote`. Put nothing but traces in it. The remote side can read and write traces there, and `add_extension` runs any file in it as JavaScript with your user's rights, whatever its extension. A script in that folder gives the remote side full access to your computer.
 3. Add the other computer's public key to `~/.ssh/authorized_keys` as one line, with absolute paths (`which node` gives the node path):
 
 ```text
 command="OPENSNOUT_CAPTURE=1 OPENSNOUT_ROOTS=/Users/you/OpenSnoutRemote /opt/homebrew/bin/node /Users/you/OpenSnout/mcp/opensnout-mcp.mjs",restrict ssh-ed25519 AAAA... devserver
 ```
+
+To accept the key only over Tailscale, put `from="100.64.0.0/10",` before `command=`. Never add the key without `command="…",restrict`: that gives the other computer a shell.
 
 On the other computer, add the server to Claude Code. SSH runs the forced command whatever command the client asks for:
 

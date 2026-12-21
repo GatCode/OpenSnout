@@ -15,7 +15,13 @@
 
 OpenSnout decodes Bluetooth LE traces and plays their LE Audio streams. It captures live with two low-cost ESP32-S31 boards, or opens traces from Ellisys and Wireshark. BabbleSim simulations should open too, after conversion (not tested).
 
-Professional analyzers cost thousands and decode only what their vendor supports. OpenSnout is not a measurement-grade tool. It covers daily trace work, and you can extend it for your own protocols.
+<p align="center">
+  <img width="700" src="docs/sniffer.jpg" alt="The open sniffer box with two ESP32-S31 boards, in front of a laptop that runs a live capture in OpenSnout">
+  <br>
+  <em>The whole sniffer: two ESP32-S31 boards, two Ethernet adapters and a USB hub in a 3D-printed box.</em>
+</p>
+
+OpenSnout covers daily trace work on low-cost hardware, and you can extend it for your own protocols. It is **NOT** a professional sniffer and will not become one: see [how it compares](#how-it-compares-to-a-professional-sniffer).
 
 ![OpenSnout with a broadcast audio trace open](docs/screenshot.png)
 
@@ -61,8 +67,23 @@ Write one in the app's **Extensions** window. Your code can stay private. Start 
 | Linux | Should build with Tauri. Not tested. |
 | Windows | The desktop app does not build yet: board discovery uses Unix network calls. The browser version runs. |
 | ESP32-S31 Function-CoreBoard with [esp-sdr](https://github.com/ESPARGOS/esp-sdr) firmware | Live capture. One board per half of the band, gigabit Ethernet. |
+| TP-Link UE306 USB Ethernet adapter ×2, RSHTECH RSH-ST07C USB hub | What we use to connect the boards. Optional: you can also connect the two boards straight to your computer. A 3D-printed [housing](hardware/housing/README.md) holds it all. |
 
-> **Beta:** we tested live capture with two ESP32-S31 boards on a MacBook Pro with M3 Pro. OpenSnout does not support Bluetooth Classic, LE Coded in live capture or LE High Data Throughput yet.
+> **Beta:** the hardware setup is at a very early stage. We tested live capture with two ESP32-S31 boards on a MacBook Pro with M3 Pro. OpenSnout does not support Bluetooth Classic, LE Coded in live capture or LE High Data Throughput yet.
+
+## How it compares to a professional sniffer
+
+> **OpenSnout is NOT a replacement for a professional analyzer**, such as those from Ellisys or Teledyne LeCroy, and it will not become one.
+
+With a strong signal, OpenSnout gets close. In a side-by-side test with an Ellisys analyzer, both received practically all packets of a nearby LE Audio broadcast. With weaker signals, the professional analyzer was clearly better.
+
+Limits of OpenSnout:
+
+- **A missing packet proves nothing.** With a weak signal, whole channels can go silent. Keep the device under test close to the boards.
+- **Live capture may drop packets with CRC errors.**
+- **Signal levels are not calibrated.**
+
+For qualification, range or coexistence tests, use a professional analyzer.
 
 ## Install
 
@@ -142,5 +163,3 @@ OpenSnout uses the work of these projects. Thank you.
 | [serde_json](https://github.com/serde-rs/json), [libc](https://github.com/rust-lang/libc), [percent-encoding](https://github.com/servo/rust-url) | JSON, system calls, URL encoding | MIT or Apache-2.0 | Yes, as Rust libraries |
 
 `cargo tree` in `src-tauri` lists all indirect Rust dependencies. Their licences are permissive (MIT, Apache-2.0, BSD, Zlib, Unicode, MPL-2.0).
-
-Ellisys and Bluetooth Analyzer are trademarks of Ellisys. Bluetooth is a trademark of the Bluetooth SIG. OpenSnout is not affiliated with Ellisys or the Bluetooth SIG.
