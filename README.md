@@ -19,7 +19,7 @@
 
 ## About
 
-OpenSnout decodes Bluetooth LE traces and plays their LE Audio streams. It captures live with two low-cost ESP32-S31 boards, or opens traces from Ellisys and Wireshark. BabbleSim simulations should open too, after conversion (not tested).
+OpenSnout decodes Bluetooth LE traces and plays their LE Audio streams. It captures live with two low-cost ESP32-S31 boards, or opens Ellisys traces and Bluetooth LE `.pcap` files. BabbleSim simulations should open too, after conversion (not tested).
 
 OpenSnout covers daily trace work on low-cost hardware, and you can extend it for your own protocols. It is **NOT** a professional sniffer and will not become one: see [how it compares](#how-it-compares-to-a-professional-sniffer).
 
@@ -62,7 +62,7 @@ Write one in the app's **Extensions** window. Your code can stay private. Start 
 | Ellisys CSV, XML and TXT exports | Yes, with fewer details than `.btt` |
 | OpenSnout live capture (`.txt`) | Yes |
 | BabbleSim simulation | Possible, not tested: convert the results with BabbleSim's `convert_results_to_ellisys` script, then open the output |
-| `.pcap` / `.pcapng` with Bluetooth LE link type 256 | Yes |
+| `.pcap` / `.pcapng` with Bluetooth LE link type 256 | Yes. nRF Sniffer captures (link type 272) and HCI logs do not open. |
 | Frontline `.cfa`, Nordic nRF Sniffer (link type 272) | Not yet |
 
 ## What it runs on
