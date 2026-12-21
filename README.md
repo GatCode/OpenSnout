@@ -9,21 +9,19 @@
     <img alt="MCP" src="https://img.shields.io/badge/MCP-blue">
   </p>
 </p>
-<br>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
+    <img src="docs/screenshot.png" alt="OpenSnout with its own live capture of an LE Audio broadcast">
+  </picture>
+</p>
 
 ## About
 
 OpenSnout decodes Bluetooth LE traces and plays their LE Audio streams. It captures live with two low-cost ESP32-S31 boards, or opens traces from Ellisys and Wireshark. BabbleSim simulations should open too, after conversion (not tested).
 
-<p align="center">
-  <img width="700" src="docs/sniffer.jpg" alt="The open sniffer box with two ESP32-S31 boards, in front of a laptop that runs a live capture in OpenSnout">
-  <br>
-  <em>The whole sniffer: two ESP32-S31 boards, two Ethernet adapters and a USB hub in a 3D-printed box.</em>
-</p>
-
 OpenSnout covers daily trace work on low-cost hardware, and you can extend it for your own protocols. It is **NOT** a professional sniffer and will not become one: see [how it compares](#how-it-compares-to-a-professional-sniffer).
-
-![OpenSnout with a broadcast audio trace open](docs/screenshot.png)
 
 ## Features
 
@@ -34,6 +32,14 @@ OpenSnout covers daily trace work on low-cost hardware, and you can extend it fo
 - **Timing view** with every packet on a time axis. Drag to measure, with snapping to packet edges.
 - **Sharing:** a `.snout` file holds the packets and, optionally, the extensions and keys the trace needs. Also saves `.pcap` and a packet list as `.txt`.
 - **MCP server** for AI agents such as Claude to open, analyze and capture traces.
+
+## Hardware
+
+Live capture uses two ESP32-S31 boards, one for each half of the band. Ours sit in a [3D-printed box](hardware/housing/README.md) with two Ethernet adapters and a USB hub. See [what it runs on](#what-it-runs-on) for the parts.
+
+<p align="center">
+  <img width="600" src="docs/sniffer.jpg" alt="The open sniffer box with two ESP32-S31 boards, in front of a laptop that runs a live capture in OpenSnout">
+</p>
 
 ## Extensions
 
