@@ -70,8 +70,8 @@ Write one in the app's **Extensions** window. Your code can stay private. Start 
 | Platform or hardware | Status |
 | --- | --- |
 | macOS on Apple silicon | Tested on a MacBook Pro with M3 Pro |
-| Linux | Should build with Tauri. Not tested. |
-| Windows | The desktop app does not build yet: board discovery uses Unix network calls. The browser version runs. |
+| Linux (x86-64) | |
+| Windows (x86-64) | |
 | ESP32-S31 Function-CoreBoard with [esp-sdr](https://github.com/ESPARGOS/esp-sdr) firmware | Live capture. One board per half of the band, gigabit Ethernet. |
 | TP-Link UE306 USB Ethernet adapter ×2, RSHTECH RSH-ST07C USB hub | What we use to connect the boards. Optional: you can also connect the two boards straight to your computer. A 3D-printed [housing](hardware/housing/README.md) holds it all. |
 

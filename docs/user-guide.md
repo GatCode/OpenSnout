@@ -12,7 +12,7 @@ npm install
 npm run build
 ```
 
-On macOS the app lands in `src-tauri/target/release/bundle/macos/OpenSnout.app`. Windows and Linux builds must be made on those systems (or in CI); Tauri does not cross-compile. Use `npm run dev` to run without bundling.
+On macOS the app lands in `src-tauri/target/release/bundle/macos/OpenSnout.app`. Build the Windows and Linux versions on those systems or in CI. Use `npm run dev` to run without bundling.
 
 ## In a browser
 
