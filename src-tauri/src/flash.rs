@@ -9,6 +9,9 @@ const CONNECT_BAUD: u32 = 115_200;
 const FLASH_BAUD: u32 = 460_800;
 const MACOS_DUPLICATE_PORT_PREFIX: &str = "/dev/tty.";
 
+/// Silicon Labs, which makes the board's USB serial chip: such ports come first in the list.
+const BOARD_UART_VID: u16 = 0x10c4;
+
 pub fn ports() -> Vec<(String, String)> {
     let mut v: Vec<_> = serialport::available_ports()
         .unwrap_or_default()
@@ -17,13 +20,17 @@ pub fn ports() -> Vec<(String, String)> {
         .filter_map(|p| match p.port_type {
             SerialPortType::UsbPort(u) => {
                 let what = [u.manufacturer, u.product].into_iter().flatten().collect::<Vec<_>>().join(" ");
-                Some((p.port_name, if what.is_empty() { format!("USB {:04x}:{:04x}", u.vid, u.pid) } else { what }))
+                Some((
+                    u.vid != BOARD_UART_VID,
+                    p.port_name,
+                    if what.is_empty() { format!("USB {:04x}:{:04x}", u.vid, u.pid) } else { what },
+                ))
             }
             _ => None,
         })
         .collect();
     v.sort();
-    v
+    v.into_iter().map(|(_, port, what)| (port, what)).collect()
 }
 
 pub type Progress = Arc<Mutex<(String, f32)>>;

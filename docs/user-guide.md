@@ -46,7 +46,7 @@ When the BASE does not match the traffic (for example, LC3 10 ms / 40 bytes decl
 
 The desktop app captures live from one or two ESP32-S31 Function-CoreBoards running the `esp32s31-stream` firmware from [esp-sdr](https://github.com/ESPARGOS/esp-sdr). Each board streams 40 MSa/s of I/Q over gigabit Ethernet. One board covers 2402–2440 MHz, which includes advertising channels 37 and 38. A second board covers 2442–2480 MHz, so two boards cover all 40 channels at once and need no channel hopping.
 
-1. **Install the firmware.** Click **Live Capture…** and open **Set up a new board**. Connect the board's UART USB port and pick it from the list, then click **Install Firmware**. OpenSnout includes the [firmware](../app/firmware/README.md), checks its SHA-256, and writes it with espflash. Repeat this for the second board.
+1. **Install the firmware.** Click **Live Capture…** and open **Set up or update a board**. Connect the board's UART USB port and pick it from the list, choose a version, then click **Install Firmware**. OpenSnout downloads the [firmware](../firmware/README.md), checks its SHA-256, and writes it with espflash. It keeps the files, so you need internet only the first time you install a version. Repeat this for the second board.
 2. **Connect Ethernet.** Connect each board to a router or switch, or straight to a gigabit Ethernet adapter on your computer. Every link on the path must be gigabit. A USB Ethernet adapter also needs USB 3 all the way: port, hub and cable.
 3. **Find the boards.** **Find Boards** checks every address in the /24 networks this Mac is on. You can also type an address, which the board prints in its UART log. OpenSnout remembers the boards for the next capture. **Find Boards** also refreshes the list: it drops saved boards that no longer answer.
 4. **Capture.** Click **Start Capture**. The list and the Timing view follow new packets. They stop when you select something or move away from the end; click **Newest** at the bottom of the list, or scroll back to the end, to follow again. Zooming the timeline keeps the newest packets in view. **Stop Capture** keeps your place and decodes the capture, audio included, like an opened trace. **Save Trace…** keeps it (see [Saving and sharing](#saving-and-sharing)).
@@ -55,7 +55,11 @@ The desktop app captures live from one or two ESP32-S31 Function-CoreBoards runn
 
 A board first asks for an address by DHCP. If nobody answers within 10 seconds, it takes an address such as `10.123.95.1` and gives your computer one in the same network. This takes about 30 seconds after the board starts. Each board has its own network, and your internet connection stays as it is.
 
-This needs the firmware that comes with OpenSnout 0.1.1 or later. If you installed a board before, click **Install Firmware** again.
+This needs firmware from OpenSnout 0.1.1 or later. If you installed a board before, update it.
+
+### Updating the firmware
+
+The list of boards shows the firmware version of each board, and **Update available** if there is a newer one. To update, connect the board's UART USB port and install the new version like on a new board. Firmware from OpenSnout 0.1.2 and earlier does not report a version, so it shows as unknown.
 
 Use gigabit adapters: each board streams about 670 Mbit/s. The status bar shows, per board, the share of samples lost on the network and the share this computer had to drop because it fell behind; with both boards it should stay at "streaming". While you capture, the list, the timing view and the Audio tab show the last minute, so a long capture stays responsive. Stop Capture opens all of it, and Save during a capture saves everything so far. If a board stops sending samples, the status bar says so. If the decoder fails, it starts afresh and the status bar counts the restarts. Details go to `~/Library/Logs/OpenSnout.log`.
 

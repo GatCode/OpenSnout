@@ -13,6 +13,7 @@ import { Follow, remember, restore, rowIndex } from './lib/follow.js';
 import { listRows, packetName, packetPayload, packetStatus } from './lib/rows.js';
 import { isSnout, readSnout, writeSnout } from './lib/snout.js';
 import { isPcap, readPcap, toPcap } from './lib/pcap.js';
+import { FIRMWARE_URL, boardFirmware, fileStore, firmwareParts, usableVersions } from './lib/firmware.js';
 
 const $ = id => document.getElementById(id);
 const ROW = 22;
@@ -1233,7 +1234,7 @@ $('saveDlg').addEventListener('close', async () => {
       presets: [...new Set(S.streams.map(s => s.ext?.preset).filter(Boolean))],
       keys: $('saveKeys').checked ? allKeys() : [],
     });
-  await saveBytes(`${base}.${fmt}`, data);
+  if (await saveBytes(`${base}.${fmt}`, data) && packets === S.live) packets.saved = true;
 });
 
 async function saveBytes(name, data, type = 'application/octet-stream') {
@@ -1368,9 +1369,8 @@ window.addEventListener('drop', async e => {
 
 const LIVE_WINDOW_PS = 60e12;
 const LIVE_SPAN_PS = 2e12;
-const cap = { on: false, boards: [], packets: [], sent: new Set(), stats: [], timer: 0, name: '', lastN: 0, lastT: 0 };
+const cap = { on: false, boards: [], packets: [], sent: new Set(), stats: [], timer: 0, name: '', lastN: 0, lastT: 0, firmware: [], flashing: false };
 S.live = null;
-const FIRMWARE = 'firmware/';
 const USB2_HINT = 'USB 2 connection, too slow: use a USB 3 port, hub and cable';
 const capMsg = t => { $('capMsg').textContent = t; };
 
@@ -1386,7 +1386,9 @@ function renderBoards() {
       : band ? `${band.name}: ${band.range}, ${band.channels}` : 'Not used: two boards already hear the whole band';
     const link = !b.ok ? '' : b.ethernet_mbps >= 1000 ? ` · ${esc(b.ethernet_mbps)} Mbit/s` : ` · <span class="bad">${esc(b.ethernet_mbps || 'no')} Mbit/s link, needs gigabit</span>`;
     const usb = b.ok && b.usb2 ? ` · <span class="bad">${USB2_HINT}</span>` : '';
-    return `<div class="cap-board"><div><b>${esc(b.addr)}</b>${b.fake ? ' <span class="muted">(test board)</span>' : ''}<small>${role}${link}${usb}</small></div>` +
+    const fw = b.ok ? boardFirmware(b.firmware, cap.firmware) : null;
+    const version = fw ? ` · ${esc(fw.text)}${fw.update ? ` · <button type="button" class="link" data-update>Update available</button>` : ''}` : '';
+    return `<div class="cap-board"><div><b>${esc(b.addr)}</b>${b.fake ? ' <span class="muted">(test board)</span>' : ''}<small>${role}${link}${usb}${version}</small></div>` +
       `<button type="button" data-rm="${esc(b.addr)}">Remove</button></div>`;
   };
   $('capBoards').innerHTML = cap.boards.length ? [...ok, ...cap.boards.filter(b => !b.ok)].map(b => row(b, ok.indexOf(b))).join('') : '<p class="muted">No boards yet.</p>';
@@ -1405,28 +1407,50 @@ function addBoards(list) {
 async function listPorts() {
   const ports = await native.invoke('serial_ports');
   const cur = $('capPort').value;
-  $('capPort').innerHTML = ports.length ? ports.map(([p, d]) => `<option value="${esc(p)}">${esc(d)} (${esc(p.replace('/dev/cu.', ''))})</option>`).join('')
+  $('capPort').innerHTML = ports.length ? ports.map(([p, d]) => `<option value="${esc(p)}">${esc(p.replace('/dev/cu.', ''))}: ${esc(d)}</option>`).join('')
     : '<option value="">No board connected over USB</option>';
   if (ports.some(([p]) => p === cur)) $('capPort').value = cur;
-  $('capFlash').disabled = !ports.length;
+  flashReady();
+}
+
+const flashReady = () => { $('capFlash').disabled = cap.flashing || !$('capPort').value || !cap.firmware.length; };
+
+/** Reads which firmware can be installed. Without internet, the list from last time still offers what is kept on this computer. */
+async function listFirmware() {
+  let index, note = '';
+  try {
+    const r = await fetch(`${FIRMWARE_URL}index.json`, { cache: 'no-cache', signal: AbortSignal.timeout(10000) });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    index = await r.json();
+    cap.firmware = usableVersions(index);
+    localStorage.setItem('opensnout.firmware', JSON.stringify(index));
+  } catch (e) {
+    cap.firmware = usableVersions(JSON.parse(localStorage.getItem('opensnout.firmware') || '{"versions":[]}'));
+    note = cap.firmware.length ? 'No connection to the firmware list. A version you installed before still works.' : 'The firmware list could not be loaded. Check your internet connection and open this window again.';
+  }
+  const cur = $('capFw').value;
+  $('capFw').innerHTML = cap.firmware.map((v, i) => `<option value="${esc(v.version)}">${esc(v.version)}${i ? '' : ' (recommended)'}</option>`).join('') || '<option value="">No firmware</option>';
+  if (cap.firmware.some(v => v.version === cur)) $('capFw').value = cur;
+  $('capFwNote').textContent = note;
+  if (!note) firmwareNote();
+  flashReady();
+  renderBoards();
+}
+
+function firmwareNote() {
+  const v = cap.firmware.find(x => x.version === $('capFw').value);
+  $('capFwNote').textContent = v ? `${v.date}. ${v.notes}` : '';
 }
 
 async function installFirmware() {
   const port = $('capPort').value, msg = t => { $('capFlashMsg').textContent = t; };
-  $('capFlash').disabled = true;
+  const v = cap.firmware.find(x => x.version === $('capFw').value);
+  cap.flashing = true; flashReady();
   $('capProg').hidden = false; $('capProg').value = 0;
   let timer = 0;
   try {
-    const v = await (await fetch(`${FIRMWARE}manifest.json`)).json();
-    const parts = [];
-    for (const p of v.parts) {
-      const r = await fetch(`${FIRMWARE}${p.name}`);
-      if (!r.ok) throw new Error(`${p.name}: HTTP ${r.status}`);
-      const b = new Uint8Array(await r.arrayBuffer());
-      const sha = crypto.subtle ? hex(new Uint8Array(await crypto.subtle.digest('SHA-256', b))).replace(/ /g, '').toLowerCase() : p.sha256;
-      if (b.length !== p.size || sha !== p.sha256) throw new Error(`${p.name} is damaged. Install OpenSnout again.`);
-      parts.push([p.offset, b]);
-    }
+    msg(`Getting firmware ${v.version}…`);
+    const parts = await firmwareParts(v, fileStore());
     const body = new Uint8Array(parts.reduce((n, [, b]) => n + b.length, 0));
     let at = 0;
     for (const [, b] of parts) { body.set(b, at); at += b.length; }
@@ -1434,12 +1458,12 @@ async function installFirmware() {
     await native.invoke('flash_firmware', body, { headers: { port, parts: JSON.stringify(parts.map(([o, b]) => [o, b.length])) } });
     clearInterval(timer); timer = 0;
     $('capProg').value = 1;
-    msg(`Installed (built ${v.build_date}). Unplug USB and go on with step 2.`);
+    msg(`Firmware ${v.version} is installed. New board: go on with step 2. Updated board: click Find Boards in about 30 seconds.`);
   } catch (e) {
     msg(`Not installed: ${e.message || e}`);
   } finally {
     if (timer) clearInterval(timer);
-    $('capFlash').disabled = false;
+    cap.flashing = false; flashReady();
   }
 }
 
@@ -1527,6 +1551,7 @@ async function startCapture() {
   $('fileName').textContent = cap.name;
   $('capBtn').querySelector('span').textContent = 'Stop Capture';
   $('capBtn').classList.add('on');
+  $('updateBar').hidden = true;
   status(`Capturing from ${boards.map(b => b.addr).join(' and ')}. Waiting for packets…`);
   cap.timer = setTimeout(pollCapture, 500);
 }
@@ -1557,9 +1582,11 @@ if (native) {
     cap.boards = JSON.parse(localStorage.getItem('opensnout.boards') || '[]').map(addr => ({ addr, ok: false, error: 'Checking…' }));
     renderBoards();
     capMsg('');
+    if (!cap.flashing) { $('capProg').hidden = true; $('capFlashMsg').textContent = ''; }
     $('capSetup').open = !cap.boards.length;
     $('capDlg').showModal();
     listPorts();
+    listFirmware();
     cap.boards = await Promise.all(cap.boards.map(b => checkBoard(b.addr)));
     renderBoards();
   });
@@ -1573,7 +1600,7 @@ if (native) {
     addBoards(found.map(b => ({ ...b, ok: true })));
     const gone = dropped ? ` Removed ${dropped} that did not answer.` : '';
     capMsg(cap.boards.length ? `${cap.boards.length} board${cap.boards.length === 1 ? '' : 's'} ready.${gone}`
-      : 'No boards found. Check that each board is on Ethernet and this Mac is on the same network, or type the address shown in the board\'s log. A board plugged straight into this computer needs about 30 seconds and the firmware from Set up a new board.');
+      : 'No boards found. Check that each board is on Ethernet and this Mac is on the same network, or type the address shown in the board\'s log. A board plugged straight into this computer needs about 30 seconds and the firmware from Set up or update a board.');
     $('capFind').disabled = false;
   });
   const addTyped = async () => {
@@ -1589,6 +1616,7 @@ if (native) {
   $('capAdd').addEventListener('click', addTyped);
   $('capAddr').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); addTyped(); } });
   $('capBoards').addEventListener('click', e => {
+    if ('update' in e.target.dataset) { $('capSetup').open = true; $('capSetup').scrollIntoView({ block: 'nearest' }); return; }
     const a = e.target.dataset.rm;
     if (a === undefined) return;
     cap.boards = cap.boards.filter(b => b.addr !== a);
@@ -1597,8 +1625,60 @@ if (native) {
   $('capPorts').addEventListener('click', listPorts);
   $('capSetup').addEventListener('toggle', () => { if ($('capSetup').open) listPorts(); });
   $('capFlash').addEventListener('click', installFirmware);
+  $('capFw').addEventListener('change', firmwareNote);
+  $('capPort').addEventListener('change', flashReady);
   $('capStart').addEventListener('click', startCapture);
 }
+
+const updater = window.__TAURI__?.updater;
+let update = null;
+
+/** asked: the user chose Check for Updates, so also say when there is none. */
+async function checkForUpdate(asked) {
+  if (!updater || update?.busy) return;
+  if (asked) status('Checking for updates…');
+  try {
+    update = await updater.check({ timeout: 15000 });
+  } catch (e) {
+    if (asked) status(`Could not check for updates: ${e}`);
+    return;
+  }
+  if (!update) { if (asked) status('OpenSnout is up to date.'); return; }
+  if (asked) status('Ready');
+  $('updateText').textContent = `OpenSnout ${update.version} is available. You have ${update.currentVersion}.`;
+  $('updateNow').textContent = 'Update and Restart';
+  $('updateBar').hidden = cap.on;
+}
+
+async function installUpdate() {
+  const text = t => { $('updateText').textContent = t; };
+  if (cap.on || cap.flashing) { text(cap.on ? 'Stop the capture before you update.' : 'Wait until the board firmware is installed.'); return; }
+  if (S.live && !S.live.saved && !update.warned) {
+    update.warned = true;
+    text('Your capture is not saved. Updating closes it.');
+    $('updateNow').textContent = 'Update Anyway';
+    return;
+  }
+  update.busy = true;
+  $('updateNow').disabled = $('updateLater').disabled = $('capBtn').disabled = true;
+  try {
+    let total = 0, got = 0;
+    text('Downloading…');
+    await update.downloadAndInstall(({ event, data }) => {
+      if (event === 'Started') total = data.contentLength;
+      else if (event === 'Progress') { got += data.chunkLength; if (total) text(`Downloading… ${Math.round(100 * got / total)}%`); }
+      else text('Installing…');
+    });
+    await native.invoke('restart');
+  } catch (e) {
+    text(`Not updated: ${e}`);
+    $('updateNow').textContent = 'Try Again';
+    update.busy = false;
+    $('updateNow').disabled = $('updateLater').disabled = $('capBtn').disabled = false;
+  }
+}
+$('updateNow').addEventListener('click', installUpdate);
+$('updateLater').addEventListener('click', () => { $('updateBar').hidden = true; });
 
 (async () => {
   try {
@@ -1612,6 +1692,7 @@ if (native) {
     };
     window.__TAURI__.event.listen('open-files', openQueued);
     openQueued();
+    checkForUpdate();
   }
   const url = new URLSearchParams(location.search).get('trace');
   if (url) {
@@ -1717,7 +1798,7 @@ if (menuApi) {
   const item = (text, action, accelerator) => ({ text, action, accelerator });
   const sep = { item: 'Separator' };
   menuApi.Menu.new({ items: [
-    { text: 'OpenSnout', items: [{ item: { About: { name: 'OpenSnout' } } }, sep, { item: 'Services' }, sep, { item: 'Hide' }, { item: 'HideOthers' }, { item: 'ShowAll' }, sep, { item: 'Quit' }] },
+    { text: 'OpenSnout', items: [{ item: { About: { name: 'OpenSnout' } } }, item('Check for Updates…', () => checkForUpdate(true)), sep, { item: 'Services' }, sep, { item: 'Hide' }, { item: 'HideOthers' }, { item: 'ShowAll' }, sep, { item: 'Quit' }] },
     { text: 'File', items: [
       item('Open Trace…', shortcuts.o, 'CmdOrCtrl+O'),
       sep,

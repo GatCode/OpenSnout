@@ -27,7 +27,18 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self' data: 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'"
+      "csp": "default-src 'self'; script-src 'self' data: 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://raw.githubusercontent.com ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDg3MkRENUNFQzkzNUQ2OUIKUldTYjFqWEp6dFV0aDgreWhKT0lkR1JMK3l6N2EvYzMveWJIOTlCalRycU0wL1R2c0NiRGp2eHkK",
+      "endpoints": [
+        "https://github.com/GatCode/OpenSnout/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
     }
   },
   "bundle": {

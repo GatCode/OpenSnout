@@ -43,10 +43,12 @@
     </div>
     <p id="capMsg" class="muted"></p>
     <details id="capSetup">
-      <summary>Set up a new board</summary>
+      <summary>Set up or update a board</summary>
       <ol>
-        <li><b>Install the firmware.</b> Connect the board's <i>UART</i> USB port to this Mac, then choose it here. OpenSnout installs the esp-sdr streaming firmware.
-          <div class="cap-row"><select id="capPort"></select> <button type="button" id="capPorts" title="Look for boards again">↻</button> <button type="button" id="capFlash">Install Firmware</button></div>
+        <li><b>Install or update the firmware.</b> Connect the board's <i>UART</i> USB port to this Mac, then choose it here. OpenSnout downloads the esp-sdr streaming firmware and installs it.
+          <div class="cap-row"><select id="capPort"></select> <button type="button" id="capPorts" title="Look for boards again">↻</button> </div>
+          <div class="cap-row"><label for="capFw">Version</label><select id="capFw"></select> <button type="button" id="capFlash" disabled>Install Firmware</button></div>
+          <p id="capFwNote" class="muted"></p>
           <progress id="capProg" max="1" value="0" hidden></progress>
           <p id="capFlashMsg" class="muted"></p></li>
         <li><b>Connect Ethernet.</b> Connect the board to a gigabit router or switch, or straight to a gigabit Ethernet adapter on a USB 3 port of this computer. On a direct cable, the board sets up the addresses itself in about 30 seconds. USB can stay connected to power the board.</li>
@@ -183,6 +185,7 @@
   </section>
 </main>
 <footer class="status"><span id="status">Ready</span><span id="viewInfo"></span><span id="appVersion"></span></footer>
+<div id="updateBar" role="status" hidden><span id="updateText"></span><button id="updateLater">Later</button><button id="updateNow" class="primary">Update and Restart</button></div>
 <div id="drop" class="drop hidden">Drop a trace to open it, or an extension (.js) to add it</div>
 <script type="module" src="main.js"></script>
 </body>

@@ -39,10 +39,28 @@
 | `test/live.mjs` | Self-check for live capture: a trace replayed as the receivers report it, with its CRC errors and truncated packets, and the TXT round trip |
 | `src-tauri/src/sniff.rs` | BLE receiver for 40 MSa/s I/Q: channelizer, GFSK demodulator, CRC (`cargo test` covers it) |
 | `src-tauri/src/board.rs` | ESP32-S31 board control, discovery and UDP streaming |
+| `app/lib/firmware.js` | Finds, downloads and checks board firmware |
 | `src-tauri/src/flash.rs` | Firmware install over the UART port (espflash) |
 | `src-tauri/examples/fakeboard.rs` | Stand-in board for testing live capture without hardware |
 | `mcp/opensnout-mcp.mjs` | MCP server for AI agents: traces, Details, timing, audio, keys, extensions and live capture without the window |
+| `test/firmware.mjs` | Self-check for the firmware list, the download check and `latest.json` |
 | `test/mcp.mjs` | Self-check for the MCP server: handshake, tools, folder limits, a trace opened and decoded |
+
+## Release
+
+1. Raise the version in `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json` and `mcp/opensnout-mcp.mjs`, commit, and push.
+2. Push a tag with that version:
+
+   ```bash
+   git tag v0.1.3 && git push origin v0.1.3
+   ```
+
+3. GitHub Actions tests, builds and signs everything and creates a draft release ([release.yml](../.github/workflows/release.yml)). To only build, start the workflow by hand on the Actions page.
+4. Check the draft on the Releases page and click **Publish release**. Installed apps then offer the update.
+
+An installed app finds an update through `latest.json` in the newest release, and installs it only if it is signed with the project's key. The public key is in `src-tauri/tauri.conf.json`. The private key is the Actions secret `TAURI_SIGNING_PRIVATE_KEY`. GitHub never shows a secret again, so keep a copy somewhere safe: without the key, installed apps can no longer update themselves.
+
+Firmware for the boards has its own versions and needs no release: see [firmware](../firmware/README.md).
 
 ## Build and test
 

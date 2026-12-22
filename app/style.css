@@ -255,6 +255,10 @@ ul.plain { list-style: none; padding: 0; margin: 4px 0; max-height: 30vh; overfl
 #capDlg ol { margin: 6px 0; padding-left: 18px; }
 #capDlg li { margin-bottom: 10px; line-height: 1.45; }
 #capDlg progress { width: 100%; accent-color: var(--accent); }
+#updateBar { position: fixed; right: 16px; bottom: 36px; z-index: 5; display: flex; gap: 8px; align-items: center; max-width: calc(100vw - 32px); padding: 10px 12px; border: var(--hair) solid var(--border); border-radius: 10px; background: var(--chrome); box-shadow: 0 6px 24px rgba(0, 0, 0, .2); }
+#updateBar[hidden] { display: none; }
+#updateText { margin-right: 8px; }
+.cap-board button.link { padding: 0; font-size: inherit; }
 .cap-row { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
 .cap-row input { flex: 1; }
 .cap-board { display: flex; gap: 12px; align-items: center; padding: 8px 12px; border-radius: 8px; background: var(--alt); margin-bottom: 6px; }

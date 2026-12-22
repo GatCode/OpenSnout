@@ -95,6 +95,8 @@ For qualification, range or coexistence tests, use a professional analyzer.
 
 Download the installer for macOS (Apple silicon), Windows or Linux from [Releases](https://github.com/GatCode/OpenSnout/releases).
 
+From version 0.1.3, OpenSnout tells you when there is a new version and installs it if you agree. It checks when it starts, or when you choose **Check for Updates…** in the menu.
+
 On macOS, the first start is blocked because the app is not notarized by Apple. To allow it, open System Settings › Privacy & Security and click **Open Anyway**.
 
 ### Build the desktop app (macOS)
@@ -183,10 +185,10 @@ OpenSnout uses the work of these projects. Thank you.
 | Project | Used for | Licence | Included in OpenSnout? |
 | --- | --- | --- | --- |
 | [liblc3](https://github.com/google/liblc3) (Google) | LC3 and LC3plus audio decoder, compiled to WebAssembly | Apache-2.0 | Yes: source in `vendor/liblc3` with its licence, binary in `app/wasm/lc3.wasm` |
-| [esp-sdr](https://github.com/ESPARGOS/esp-sdr) (ESPARGOS) | The `esp32s31-stream` firmware that turns an ESP32-S31 into an I/Q receiver | GPL-3.0 | Yes, as separate firmware files with a small change: see [app/firmware](app/firmware/README.md). OpenSnout writes them to the board and talks to it over the network. |
+| [esp-sdr](https://github.com/ESPARGOS/esp-sdr) (ESPARGOS) | The `esp32s31-stream` firmware that turns an ESP32-S31 into an I/Q receiver | GPL-3.0 | Yes, as separate firmware files with a small change: see [firmware](firmware/README.md). OpenSnout downloads them, writes them to the board and talks to it over the network. |
 | [SoapyESPSDR](https://github.com/ESPARGOS/SoapyESPSDR) (ESPARGOS) | Reference for the board's control and streaming protocol | GPL-3.0 | No |
 | [espflash](https://github.com/esp-rs/espflash) | Writes the firmware to the board over USB | MIT or Apache-2.0 | Yes, as a Rust library |
-| [Tauri](https://tauri.app) and its dialog plugin | Desktop app shell, file dialogs | MIT or Apache-2.0 | Yes, as Rust libraries |
+| [Tauri](https://tauri.app) and its dialog and updater plugins | Desktop app shell, file dialogs, app updates | MIT or Apache-2.0 | Yes, as Rust libraries |
 | [cpal](https://github.com/RustAudio/cpal) | Audio output in the desktop app | Apache-2.0 | Yes, as a Rust library |
 | [RustFFT](https://github.com/ejmahler/RustFFT) | FFT in the live-capture receiver | MIT or Apache-2.0 | Yes, as a Rust library |
 | [serialport-rs](https://github.com/serialport/serialport-rs) | USB serial ports for firmware install | MPL-2.0 | Yes, as an unchanged Rust library |

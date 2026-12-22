@@ -137,6 +137,12 @@ fn flash_progress(s: State<'_, Sniffer>) -> (String, f32) {
     s.flash.lock().unwrap().clone()
 }
 
+/// Starts the version that an update has just installed.
+#[tauri::command]
+fn restart(app: tauri::AppHandle) {
+    app.request_restart();
+}
+
 #[tauri::command]
 async fn boards_find() -> Vec<serde_json::Value> {
     tauri::async_runtime::spawn_blocking(board::discover).await.unwrap_or_default()
@@ -279,6 +285,7 @@ pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Opened::default())
         .setup(move |app| {
             queue_open(app.handle(), args.clone());
@@ -298,6 +305,7 @@ pub fn run() {
             serial_ports,
             flash_firmware,
             flash_progress,
+            restart,
             boards_find,
             board_status,
             capture_start,
