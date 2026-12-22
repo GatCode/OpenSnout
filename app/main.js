@@ -3,12 +3,14 @@ import { openExport } from './lib/export.js';
 import { buildModel, keyKinds, keyList } from './lib/model.js';
 import { hex, PHY } from './lib/ble.js';
 import { itemDetails } from './lib/details.js';
-import { chOf, crcText, fmtT } from './lib/format.js';
+import { chOf, fmtT } from './lib/format.js';
 import { audioStreams, frameReport, lc3File, presetExtension, resolveCodec, routeTracks, streamFrames, streamKind, wav } from './lib/audio.js';
 import { CONCEALED, IDLE, MUTED, RECEIVED, loadLc3, markIdle } from './lib/lc3.js';
 import extensions, { files as extFiles } from './ext/index.js';
 import { loadExtension, TEMPLATE } from './lib/userext.js';
 import { BANDS, livePacket, watchList, toTxt } from './lib/live.js';
+import { Follow, remember, restore, rowIndex } from './lib/follow.js';
+import { listRows, packetName, packetPayload, packetStatus } from './lib/rows.js';
 import { isSnout, readSnout, writeSnout } from './lib/snout.js';
 import { isPcap, readPcap, toPcap } from './lib/pcap.js';
 
@@ -46,47 +48,51 @@ const traceState = () => {
 const setPlaying = on => { $('play').textContent = on ? 'Pause' : 'Play'; $('play').classList.toggle('on', on); };
 
 const COLS = [
-  ['Item', 'minmax(220px, 2.4fr)'], ['Status', '78px'], ['Payload', 'minmax(120px, 1.2fr)'], ['Time', '102px'],
-  ['Time Delta', '100px'], ['Communication', 'minmax(160px, 1.6fr)'], ['Application', '76px'],
+  ['Item', 'minmax(220px, 2.4fr)'], ['Status', '78px'], ['Payload', 'minmax(120px, 1.2fr)'], ['Time', '128px'],
+  ['Time Delta', '112px'], ['Communication', 'minmax(160px, 1.6fr)'], ['Application', '76px'],
 ];
-document.querySelector('.overview').style.setProperty('--cols', COLS.map(c => c[1]).join(' '));
-$('head').innerHTML = COLS.map(c => `<div role="columnheader">${c[0]}</div>`).join('');
-
-function itemVisible(it, q, dev, filter) {
-  if (filter === 'nobg' && it.cat === 'bg') return false;
-  if (filter === 'iso' && it.cat !== 'iso') return false;
-  if (filter === 'conn' && it.cat !== 'conn' && it.cat !== 'iso') return false;
-  if (filter === 'adv' && it.cat !== 'adv' && it.cat !== 'periodic') return false;
-  if (dev && it.advA !== dev && !it.devs?.includes(dev)) return false;
-  if (q) {
-    // PDU types (ADV_EXT_IND, AUX_ADV_IND, ...) of the row's packets, so they can be searched too; cached per row.
-    it.pduTypes ??= [...new Set((it.packets || [it.primary]).map(p => p && S.model.decoded[p.index]?.type).filter(t => typeof t === 'string'))].join(' ');
-    const hay = `${it.title} ${it.sub || ''} ${it.comm} ${it.status} ${it.app} ${it.pduTypes} ${it.payload ? hex(it.payload) : ''}`.toLowerCase();
-    if (!q.split(/\s+/).every(w => hay.includes(w))) return false;
-  }
-  return true;
+const MIN_COL_PX = 48;
+// Widths the user has dragged, by column name. The other columns keep their default.
+const colWidths = JSON.parse(localStorage.getItem('opensnout.cols') || '{}');
+function sizeColumns() {
+  const cols = COLS.map(([name, width]) => (colWidths[name] ? `${colWidths[name]}px` : width)), style = document.querySelector('.overview').style;
+  style.setProperty('--cols', cols.join(' '));
+  style.setProperty('--cols-min', `${cols.reduce((sum, c) => sum + +c.match(/\d+/)[0], 0)}px`);
 }
+sizeColumns();
+$('head').innerHTML = COLS.map(c => `<div role="columnheader">${c[0]}<span class="split-col" title="Drag to resize"></span></div>`).join('');
+$('head').querySelectorAll('.split-col').forEach((bar, i) => {
+  const cells = [...$('head').children], save = () => { sizeColumns(); localStorage.setItem('opensnout.cols', JSON.stringify(colWidths)); };
+  bar.addEventListener('pointerdown', e => {
+    if (e.button) return;
+    e.preventDefault();
+    bar.setPointerCapture(e.pointerId);
+    const widths = cells.map(c => c.offsetWidth);
+    const move = ev => {
+      // The columns before this one keep their width, so that its edge stays under the pointer.
+      for (let k = 0; k < i; k++) colWidths[COLS[k][0]] = widths[k];
+      colWidths[COLS[i][0]] = Math.max(MIN_COL_PX, Math.round(widths[i] + ev.clientX - e.clientX));
+      save();
+    };
+    bar.addEventListener('pointermove', move);
+    bar.addEventListener('lostpointercapture', () => bar.removeEventListener('pointermove', move), { once: true });
+  });
+  bar.addEventListener('dblclick', () => { delete colWidths[COLS[i][0]]; save(); });
+});
+
+// Whether the list shows every packet on its own row instead of items.
+let packetView = false;
 
 function rebuildRows(keep = true) {
-  const m = S.model;
-  if (!m) return;
-  const q = $('search').value.trim().toLowerCase(), dev = $('device').value, filter = $('filter').value;
-  const rows = [];
-  let prevT = null;
-  for (const it of m.items) {
-    if (!itemVisible(it, q, dev, filter)) continue;
-    rows.push({ it, t: it.t, dt: prevT === null ? null : it.t - prevT });
-    prevT = it.t;
-    if (S.expanded.has(it.id)) {
-      let pt = it.t;
-      for (const p of it.packets) { rows.push({ it, p, t: p.t, dt: p.t - pt }); pt = p.t; }
-    }
-  }
+  if (!S.model) return;
+  const rows = listRows(S.model, { search: $('search').value, dev: $('device').value, filter: $('filter').value, expanded: S.expanded, packets: packetView });
   S.rows = rows;
   $('spacer').style.height = `${rows.length * ROW}px`;
-  $('count').textContent = `${rows.filter(r => !r.p).length.toLocaleString()} items displayed`;
+  const n = rows.filter(r => packetView || !r.p).length;
+  $('count').textContent = `${n.toLocaleString()} ${packetView ? 'packet' : 'item'}${n === 1 ? '' : 's'} displayed`;
+  $('noRows').hidden = n > 0 || !S.model.packets.length;
   $('body').setAttribute('aria-rowcount', rows.length);
-  if (keep && S.sel) S.selIndex = findRow(S.sel.it, S.sel.p);
+  if (keep) S.selIndex = S.sel ? findRow(S.sel.it, S.sel.p) : undefined;
   renderRows();
 }
 
@@ -96,7 +102,7 @@ function findRow(it, p) {
 
 function rowHtml(r, i) {
   const it = r.it, m = S.model;
-  const cls = `row${r.p ? ' child' : ''}${i % 2 ? ' odd' : ''}${i === S.selIndex ? ' sel' : ''}`;
+  const cls = `row${r.p && !packetView ? ' child' : ''}${i % 2 ? ' odd' : ''}${i === S.selIndex ? ' sel' : ''}`;
   if (!r.p) {
     const open = S.expanded.has(it.id);
     const st = it.status === 'OK' ? 'OK' : `<span class="bad">${esc(it.status)}</span>`;
@@ -106,16 +112,26 @@ function rowHtml(r, i) {
       <div role="gridcell">${esc(payloadText(it.payload))}</div><div role="gridcell">${fmtT(r.t)}</div><div role="gridcell">${r.dt === null ? '' : fmtT(r.dt)}</div>
       <div role="gridcell" title="${esc(it.comm)}">${esc(it.comm)}</div><div role="gridcell">${esc(it.app)}</div></div>`;
   }
-  const p = r.p, c = m.crc[p.index];
-  const d = m.decoded[p.index];
-  const name = d?.type || d?.title || (it.cat === 'iso' ? 'ISO PDU' : 'Packet');
+  const p = r.p, status = packetStatus(m, it, p), name = packetName(m, it, p);
   const len = p.air.length > 5 ? p.air[5] : 0;
+  const statusCell = `<div role="gridcell">${status === 'OK' ? 'OK' : `<span class="bad">${esc(status)}</span>`}</div>`;
+  if (packetView) return `<div class="${cls}" data-i="${i}" id="r${i}" role="row" aria-rowindex="${i + 1}" aria-selected="${i === S.selIndex}" aria-level="1">
+    <div role="gridcell"><span class="dot ${it.cat}"></span>${esc(name)} <span class="sub">(ch ${chOf(p)}, ${esc(PHY[p.phy] || p.phy)})</span></div>
+    ${statusCell}
+    <div role="gridcell">${esc(payloadText(packetPayload(m, p)))}</div><div role="gridcell">${fmtT(p.t)}</div><div role="gridcell">${r.dt === null ? '' : fmtT(r.dt)}</div>
+    <div role="gridcell" title="${esc(it.comm)}">${esc(it.comm)}</div><div role="gridcell">${esc(it.app)}</div></div>`;
   return `<div class="${cls}" data-i="${i}" id="r${i}" role="row" aria-rowindex="${i + 1}" aria-selected="${i === S.selIndex}" aria-level="2">
     <div role="gridcell" style="padding-left:34px"><span class="dot pkt"></span>${esc(name)} <span class="sub">(ch ${chOf(p)}, ${esc(PHY[p.phy] || p.phy)})</span></div>
-    <div role="gridcell">${c === 'ok' ? 'OK' : `<span class="bad">${crcText(c)}</span>`}</div>
+    ${statusCell}
     <div role="gridcell">${len} bytes</div><div role="gridcell">${fmtT(p.t)}</div><div role="gridcell">${fmtT(r.dt)}</div>
     <div role="gridcell">AA 0x${esc(p.aa.toString(16).toUpperCase().padStart(8, '0'))}</div><div role="gridcell">LE-LL</div></div>`;
 }
+
+// The full text of a cell that is cut off.
+$('body').addEventListener('mouseover', e => {
+  const cell = e.target.closest('.row > div');
+  if (cell) cell.title = cell.scrollWidth > cell.clientWidth ? cell.textContent.trim() : '';
+});
 
 function renderRows() {
   const body = $('body');
@@ -126,15 +142,34 @@ function renderRows() {
   let html = '';
   for (let i = first; i < last; i++) html += rowHtml(S.rows[i], i);
   rowsEl.innerHTML = html;
+  showNewest();
 }
+
+const timingFollows = () => !timing.measure && timing.follow.follows(timing.origin + timing.span >= S.traceEnd - 1e9);
+// During a capture, the way back to the newest packets once a view has stopped following them.
+function showNewest() {
+  $('newest').hidden = !cap.on || !S.model || (listFollow.follows(atListEnd()) && timingFollows());
+}
+$('newest').addEventListener('click', () => {
+  listFollow.release(); timing.follow.release();
+  timing.measure = null;
+  // Zoomed in closer than this, there is mostly nothing to see at the end.
+  timing.span = Math.max(timing.span, LIVE_SPAN_PS);
+  timing.origin = S.traceEnd - timing.span;
+  $('body').scrollTop = $('body').scrollHeight;
+  timing.draw();
+  renderRows();
+});
 
 function selectRow(i, { scroll = true, fromView = false } = {}) {
   if (i < 0 || i >= S.rows.length) return;
   S.selIndex = i;
   S.sel = S.rows[i];
+  listFollow.hold(); timing.follow.hold();
   if (scroll) {
     const body = $('body'), y = i * ROW;
     if (y < body.scrollTop || y + ROW > body.scrollTop + body.clientHeight) body.scrollTop = Math.round((y - body.clientHeight / 2) / ROW) * ROW;
+    listFollow.placed(body.scrollTop);
   }
   renderRows();
   $('body').setAttribute('aria-activedescendant', `r${i}`);
@@ -143,11 +178,13 @@ function selectRow(i, { scroll = true, fromView = false } = {}) {
   if (!fromView) { timing.reveal(S.cursorT); audioView.reveal(S.cursorT); }
   timing.draw();
   audioView.draw();
+  $('timingLanes').children[S.laneOf.get(S.sel.it)]?.scrollIntoView({ block: 'nearest' });
 }
 
 function selectItem(it, p = null) {
+  if (packetView) p ??= it.primary;
   let i = findRow(it, p);
-  if (i < 0 && p) { S.expanded.add(it.id); rebuildRows(); i = findRow(it, p); }
+  if (i < 0 && p && !packetView) { S.expanded.add(it.id); rebuildRows(); i = findRow(it, p); }
   if (i < 0) {
     $('filter').value = 'all'; $('device').value = ''; $('search').value = '';
     rebuildRows(); i = findRow(it, p);
@@ -159,23 +196,46 @@ function toggle(i) {
   const r = S.rows[i];
   if (!r || r.p) return;
   if (S.expanded.has(r.it.id)) S.expanded.delete(r.it.id); else S.expanded.add(r.it.id);
+  listFollow.hold();
   rebuildRows();
 }
 
-$('body').addEventListener('scroll', renderRows);
-$('body').addEventListener('click', e => {
+const atListEnd = () => $('body').scrollTop + $('body').clientHeight >= $('body').scrollHeight - 2 * ROW;
+const listFollow = new Follow();
+$('body').addEventListener('scroll', () => {
+  listFollow.scrolled($('body').scrollTop, atListEnd());
+  renderRows();
+  document.querySelector('.table-head').scrollLeft = $('body').scrollLeft;
+});
+// On press, like a native list: a live capture replaces the rows between press and release, which would lose a click.
+$('body').addEventListener('mousedown', e => {
+  const r = e.target.closest('.row');
+  if (!r || e.button !== 0) return;
+  e.preventDefault();
+  $('body').focus({ preventScroll: true });
   const t = e.target.closest('[data-t]');
   if (t) { toggle(+t.dataset.t); return; }
-  const r = e.target.closest('.row');
-  if (r) selectRow(+r.dataset.i, { scroll: false });
+  if (e.detail === 2) toggle(+r.dataset.i); else selectRow(+r.dataset.i, { scroll: false });
 });
-$('body').addEventListener('dblclick', e => { const r = e.target.closest('.row'); if (r) toggle(+r.dataset.i); });
 $('body').addEventListener('keydown', e => {
   if (S.selIndex === undefined) return;
   const page = Math.floor($('body').clientHeight / ROW);
   const k = { ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page }[e.key];
   if (k) { e.preventDefault(); selectRow(Math.max(0, Math.min(S.rows.length - 1, S.selIndex + k))); }
   else if ((e.key === 'ArrowRight' && !S.expanded.has(S.sel.it.id)) || (e.key === 'ArrowLeft' && S.expanded.has(S.sel.it.id) && !S.sel.p) || e.key === 'Enter') { e.preventDefault(); toggle(S.selIndex); }
+});
+for (const b of document.querySelectorAll('[data-list]')) b.addEventListener('click', () => {
+  const packets = b.dataset.list === 'packets', body = $('body'), top = S.rows[Math.floor(body.scrollTop / ROW)], atEnd = atListEnd();
+  if (packets === packetView) return;
+  packetView = packets;
+  for (const x of document.querySelectorAll('[data-list]')) { x.classList.toggle('active', x === b); x.setAttribute('aria-pressed', x === b); }
+  if (S.sel) S.sel = packets ? { ...S.sel, p: S.sel.p || S.sel.it.primary } : { ...S.sel, p: null };
+  rebuildRows();
+  if (S.selIndex >= 0) { selectRow(S.selIndex); return; }
+  // Nothing selected: stay at the same time, or at the end of a live capture.
+  body.scrollTop = atEnd ? body.scrollHeight : rowIndex(S.rows, top) * ROW;
+  listFollow.placed(body.scrollTop);
+  renderRows();
 });
 for (const id of ['filter', 'device']) $(id).addEventListener('change', () => rebuildRows());
 let searchTimer;
@@ -234,21 +294,32 @@ $('details').addEventListener('click', e => {
 });
 $('details').addEventListener('dblclick', e => { const n = e.target.closest('.has-kids'); if (n) toggleNode(n); });
 
+const TICK_PX = 70, WHEEL_LINE_PX = 16, WHEEL_NOTCH_PX = 50, SWIPE_GAP_MS = 150;
+
 class TimeView {
   constructor(canvas, lanesEl, drawFn, onPick) {
-    Object.assign(this, { canvas, lanesEl, drawFn, onPick, origin: 0, span: 5e11 });
-    let drag = null;
+    Object.assign(this, { canvas, lanesEl, drawFn, onPick, origin: 0, span: 5e11, follow: new Follow() });
+    let drag = null, pinch = 0, swipe = { x: 0, y: 0, sideways: false, last: -Infinity };
+    const frac = e => { const r = canvas.getBoundingClientRect(); return (e.clientX - r.left) / r.width; };
     canvas.addEventListener('wheel', e => {
       e.preventDefault();
-      const r = canvas.getBoundingClientRect(), x = (e.clientX - r.left) / r.width;
-      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) { this.origin += (e.deltaX / r.width) * this.span; }
-      else {
-        const t = this.origin + x * this.span, k = Math.exp(e.deltaY * 0.002);
-        this.span = Math.max(2e6, Math.min(S.traceEnd * 1.1 || 1e12, this.span * k));
-        this.origin = t - x * this.span;
-      }
-      this.draw();
+      if (pinch) return;
+      const unit = e.deltaMode ? WHEEL_LINE_PX : 1, pinching = e.ctrlKey || e.metaKey;
+      // Shift turns a mouse wheel sideways. macOS does this itself, other systems do not.
+      const [dx, dy] = (e.shiftKey && !e.deltaX ? [e.deltaY, 0] : [e.deltaX, e.deltaY]).map(d => d * unit);
+      // Chromium reports a pinch as small wheel steps with Ctrl.
+      if (pinching) { this.zoom(Math.exp(Math.max(-WHEEL_NOTCH_PX, Math.min(WHEEL_NOTCH_PX, dy)) * (Math.abs(dy) < WHEEL_NOTCH_PX ? 0.01 : 0.002)), frac(e)); return; }
+      // A swipe is never quite straight: keep to its main direction, and change only when the fingers clearly do.
+      if (e.timeStamp - swipe.last > SWIPE_GAP_MS) swipe = { x: 0, y: 0, sideways: Math.abs(dx) > Math.abs(dy) };
+      Object.assign(swipe, { last: e.timeStamp, x: swipe.x * 0.8 + Math.abs(dx), y: swipe.y * 0.8 + Math.abs(dy) });
+      if (swipe.sideways ? swipe.y > 3 * swipe.x : swipe.x > 3 * swipe.y) swipe.sideways = !swipe.sideways;
+      if (swipe.sideways) { this.origin += (dx / canvas.clientWidth) * this.span; this.redraw(); }
+      else lanesEl.scrollTop += dy;
     }, { passive: false });
+    // WebKit, and so the macOS app, reports a pinch as gesture events.
+    canvas.addEventListener('gesturestart', e => { e.preventDefault(); pinch = e.scale || 1; });
+    canvas.addEventListener('gesturechange', e => { e.preventDefault(); if (pinch && e.scale > 0) { this.zoom(pinch / e.scale, frac(e)); pinch = e.scale; } });
+    canvas.addEventListener('gestureend', e => { e.preventDefault(); pinch = 0; });
     const at = e => { const r = canvas.getBoundingClientRect(); return this.origin + ((e.clientX - r.left) / r.width) * this.span; };
     const edgeAt = e => {
       if (!this.measure) return null;
@@ -258,7 +329,7 @@ class TimeView {
       return d(k) <= 5 ? k : null;
     };
     canvas.addEventListener('mousedown', e => {
-      if (e.button > 1) return;
+      if (e.button > 1 || !S.model) return;
       // Pan: Ctrl- or Option/Alt-drag, or the middle button.
       const pan = e.button === 1 || e.altKey || e.ctrlKey, edge = !pan && edgeAt(e);
       drag = { x: e.clientX, o: this.origin, moved: false, pan, edge, start: pan || edge ? 0 : this.snapAt(at(e)) };
@@ -274,7 +345,7 @@ class TimeView {
       if (drag.pan) this.origin = drag.o - (dx / canvas.clientWidth) * this.span;
       else if (drag.edge) this.measure[drag.edge] = this.snapAt(at(e));
       else this.measure = { a: drag.start, b: this.snapAt(at(e)) };
-      this.draw();
+      this.redraw();
     });
     window.addEventListener('mouseup', e => {
       if (drag && !drag.moved && !drag.pan && !drag.edge && e.target === canvas) {
@@ -287,9 +358,32 @@ class TimeView {
       if (drag?.pan) canvas.style.cursor = '';
       drag = null;
     });
+    lanesEl.addEventListener('scroll', () => this.draw());
     new ResizeObserver(() => this.draw()).observe(canvas);
   }
   x(t) { return ((t - this.origin) / this.span) * this.w; }
+  // One draw per frame, however many events the trackpad sends.
+  redraw() { this.follow.release(); this.frame ||= requestAnimationFrame(() => { this.frame = 0; this.draw(); }); }
+  // k below 1 zooms in. The time at x (0 to 1 across the view) stays where it is.
+  zoom(k, x = 0.5) {
+    // While it follows a capture, the newest packets stay in view.
+    if (this === timing && cap.on && timingFollows()) x = 1;
+    const t = this.origin + x * this.span, start = S.model?.packets[0]?.t ?? 0;
+    this.span = Math.max(2e6, Math.min((S.traceEnd - start) * 1.1 || 1e12, this.span * k));
+    this.origin = t - x * this.span;
+    this.redraw();
+  }
+  fit() {
+    const start = S.model?.packets[0]?.t ?? 0, length = S.traceEnd - start;
+    if (!(length > 0)) return;
+    this.span = length * 1.04; this.origin = start - length * 0.02;
+    this.redraw();
+  }
+  // Keeps the trace in view: at most a small margin before its start and after its end.
+  keepInView() {
+    const start = S.model.packets[0]?.t ?? 0, margin = this.span * 0.05, first = start - margin, last = S.traceEnd + margin - this.span;
+    this.origin = Math.max(Math.min(first, last), Math.min(Math.max(first, last), this.origin));
+  }
   snapAt(t) {
     const tol = (8 / this.w) * this.span;
     let best = t, d = tol;
@@ -326,11 +420,12 @@ class TimeView {
     this.w = c.clientWidth; this.h = c.clientHeight;
     g.clearRect(0, 0, this.w, this.h);
     if (!S.model) return;
+    this.keepInView();
     this.drawFn(g, this);
     if (this.measure) this.drawMeasure(g);
     g.fillStyle = C.text2; g.font = '10px -apple-system, system-ui';
-    const step = 10 ** Math.floor(Math.log10(this.span / 6));
-    const st = this.span / step > 30 ? step * 5 : this.span / step > 12 ? step * 2 : step;
+    const closest = (this.span / this.w) * TICK_PX, step = 10 ** Math.floor(Math.log10(closest));
+    const st = [1, 2, 5].map(k => k * step).find(x => x >= closest) ?? 10 * step;
     for (let t = Math.ceil(this.origin / st) * st; t < this.origin + this.span; t += st) {
       const x = this.x(t);
       g.fillRect(x, this.h - 4, 1, 4);
@@ -347,15 +442,24 @@ class TimeView {
 
 const fmtSpan = ps => ps >= 1e12 ? `${(ps / 1e12).toFixed(6)} s` : ps >= 1e9 ? `${(ps / 1e9).toFixed(3)} ms` : ps >= 1e6 ? `${(ps / 1e6).toFixed(3)} µs` : `${(ps / 1e3).toFixed(0)} ns`;
 
-const TWO_LINE_LANE_PX = 38;
+const TWO_LINE_LANE_PX = 38, MIN_LANE_PX = 18, AXIS_PX = 16;
 let lanes = [];
+const laneHeight = () => Math.max(MIN_LANE_PX, ($('timingLanes').clientHeight - AXIS_PX) / lanes.length);
+function sizeLanes() {
+  const lh = laneHeight();
+  for (const el of $('timingLanes').children) { el.style.height = `${lh}px`; el.classList.toggle('compact', lh < TWO_LINE_LANE_PX); }
+  return lh;
+}
 function setupLanes() {
-  const m = S.model;
+  const m = S.model, el = $('timingLanes'), before = laneHeight(), scrolled = el.scrollTop, first = lanes[Math.floor(scrolled / before)]?.label;
   lanes = m.lanes;
   const laneOf = new Map();
   for (const it of m.items) laneOf.set(it, lanes.findIndex(l => l.test(it)));
   S.laneOf = laneOf;
-  $('timingLanes').innerHTML = lanes.map(l => `<div class="lane" title="${esc(l.label)}${l.sub ? ` · ${esc(l.sub)}` : ''}"><label>${esc(l.label)}</label><small>${esc(l.sub)}</small></div>`).join('');
+  el.innerHTML = lanes.map(l => `<div class="lane" title="${esc(l.label)}${l.sub ? ` · ${esc(l.sub)}` : ''}"><label>${esc(l.label)}</label><small>${esc(l.sub)}</small></div>`).join('');
+  const lh = sizeLanes(), i = lanes.findIndex(l => l.label === first);
+  // Rows come and go during a live capture: keep the same one at the top.
+  el.scrollTop = scrolled && i >= 0 ? i * lh + scrolled % before : scrolled;
 }
 
 function firstPacketAt(t) {
@@ -393,29 +497,34 @@ function retransmissions(m) {
 }
 
 const timing = new TimeView($('timingCanvas'), $('timingLanes'), (g, v) => {
-  const m = S.model, lh = (v.h - 16) / lanes.length;
-  [...$('timingLanes').children].forEach(el => { el.style.height = `${lh}px`; el.classList.toggle('compact', lh < TWO_LINE_LANE_PX); });
+  const m = S.model, lh = sizeLanes(), top = $('timingLanes').scrollTop, bottom = v.h - AXIS_PX;
+  g.save();
+  g.beginPath(); g.rect(0, 0, v.w, bottom); g.clip();
   g.strokeStyle = C.grid;
-  for (let i = 1; i <= lanes.length; i++) { const y = Math.round(i * lh) + .5; g.beginPath(); g.moveTo(0, y); g.lineTo(v.w, y); g.stroke(); }
+  for (let i = 1; i <= lanes.length; i++) { const y = Math.round(i * lh - top) + .5; g.beginPath(); g.moveTo(0, y); g.lineTo(v.w, y); g.stroke(); }
   const P = m.packets, end = v.origin + v.span, retx = retransmissions(m);
   const colors = { iso: C.iso, periodic: C.periodic, adv: C.adv, ctrl: C.ctrl, conn: C.conn, bg: C['bg-item'] };
   for (let i = Math.max(0, firstPacketAt(v.origin) - 1); i < P.length && P[i].t < end; i++) {
-    const p = P[i], it = S.pktItem[i], lane = S.laneOf.get(it);
+    const p = P[i], it = S.pktItem[i], lane = S.laneOf.get(it), y = lane * lh - top;
+    if (y + lh < 0 || y > bottom) continue;
     const x = v.x(p.t), w = Math.max(1, v.x(p.t + p.dur) - x);
     g.fillStyle = m.crc[i] === 'ok' ? colors[it.cat] : C.text3; // CRC-failed copies greyed, not alarming red
     // Retransmission: the same pastel tint for every repeat, however many there are.
     if (retx.has(i)) g.fillStyle = tint(g.fillStyle);
-    g.fillRect(x, lane * lh + 3, w, lh - 6);
+    g.fillRect(x, y + 3, w, lh - 6);
   }
   if (S.sel) {
-    const it = S.sel.it, lane = S.laneOf.get(it);
+    const it = S.sel.it, lane = S.laneOf.get(it), p = packetView && S.sel.p, start = p ? p.t : it.t, end = p ? p.t + p.dur : it.end;
     g.strokeStyle = C.cursor; g.lineWidth = 2;
-    const x = v.x(it.t), w = Math.max(3, v.x(it.end) - x);
-    g.strokeRect(x - 2, lane * lh + 1, w + 4, lh - 2);
+    const x = v.x(start), w = Math.max(3, v.x(end) - x);
+    g.strokeRect(x - 2, lane * lh - top + 1, w + 4, lh - 2);
     g.lineWidth = 1;
   }
+  g.restore();
+  showNewest();
 }, (t, y) => {
-  const m = S.model, lane = Math.floor((y * timing.h) / ((timing.h - 16) / lanes.length));
+  const m = S.model, py = y * timing.h;
+  const lane = py > timing.h - AXIS_PX ? -1 : Math.floor((py + $('timingLanes').scrollTop) / laneHeight());
   const tol = (6 / timing.w) * timing.span;
   let best = null;
   for (let i = Math.max(0, firstPacketAt(t - tol - 1e10)); i < m.packets.length && m.packets[i].t < t + tol; i++) {
@@ -424,12 +533,13 @@ const timing = new TimeView($('timingCanvas'), $('timingLanes'), (g, v) => {
     const d = t < p.t ? p.t - t : t > p.t + p.dur ? t - p.t - p.dur : 0;
     if (d <= tol && (!best || d < best.d)) best = { d, it, p };
   }
-  if (best) selectItem(best.it);
+  if (best) selectItem(best.it, packetView ? best.p : null);
   else { S.cursorT = t; audioView.draw(); }
   // Audio plays from the white cursor: start there on Space, or jump there while playing.
   seek(S.cursorT);
   timing.draw();
 });
+
 
 timing.edges = (t0, t1) => {
   const P = S.model.packets, out = [];
@@ -442,14 +552,23 @@ window.addEventListener('keydown', e => {
 
 const audio = { ctx: null, src: null, startedAt: 0, offset: 0, playing: false, sr: 16000, gen: 0 };
 
+const MIN_AUDIO_LANE_PX = 64;
+function sizeAudioLanes() {
+  const lh = Math.max(MIN_AUDIO_LANE_PX, ($('audioLanes').clientHeight - AXIS_PX) / S.decoded.length);
+  for (const el of $('audioLanes').children) el.style.height = `${lh}px`;
+  return lh;
+}
+
 const audioView = new TimeView($('audioCanvas'), $('audioLanes'), (g, v) => {
   const n = S.decoded.length;
-  if (!n) { g.fillStyle = C.text2; g.font = '12px -apple-system, system-ui'; g.fillText('No audio streams in this trace.', 12, 22); return; }
-  const lh = (v.h - 16) / n;
-  [...$('audioLanes').children].forEach(el => { el.style.height = `${lh}px`; });
+  if (!n) return;
+  const lh = sizeAudioLanes(), top = $('audioLanes').scrollTop, bottom = v.h - AXIS_PX;
+  g.save();
+  g.beginPath(); g.rect(0, 0, v.w, bottom); g.clip();
   const gain = gainLin(), showStatus = $('frameStatus').checked;
   S.decoded.forEach((d, k) => {
-    const y0 = k * lh;
+    const y0 = k * lh - top;
+    if (y0 + lh < 0 || y0 > bottom) return;
     g.fillStyle = k % 2 ? C.alt : C.pane; g.fillRect(0, y0, v.w, lh);
     const wave = S.mute.has(k) ? C['wave-off'] : C.wave;
     const sr = d.cfg.sampleRate, pcm = d.pcm, start = d.t0, st = d.status, ns = d.ns;
@@ -474,9 +593,10 @@ const audioView = new TimeView($('audioCanvas'), $('audioLanes'), (g, v) => {
     }
     g.fillStyle = C.grid; g.fillRect(0, y0 + lh - 1, v.w, 1);
   });
+  g.restore();
 }, (t, y) => {
   seek(t);
-  const k = Math.min(S.decoded.length - 1, Math.floor((y * audioView.h) / ((audioView.h - 16) / S.decoded.length)));
+  const k = Math.min(S.decoded.length - 1, Math.floor((y * audioView.h + $('audioLanes').scrollTop) / sizeAudioLanes()));
   const d = S.decoded[k];
   if (!d) return;
   const iso = d.stream.isoIntervalUs * 1e6;
@@ -535,11 +655,14 @@ function decodeAll(live = false) {
     const silent = !error && !stream.encrypted && present > 0 && peak < 1e-4;
     return { stream, cfg, t0, pcm, bad, ns, status, frameList: frames, frames: frames.length, missing: frames.length - present, dc, error, silent, rejected };
   });
+  const scrolled = $('audioLanes').scrollTop;
   $('audioLanes').innerHTML = S.decoded.map((d, k) => `<div class="lane">
     <div class="lanehead"><label title="${esc(d.stream.label)}"><input type="checkbox" data-k="${k}" ${S.mute.has(k) ? '' : 'checked'}> ${esc(d.stream.label)}</label>
     <select data-route="${k}" title="Speakers for this track. Auto: one track on both; left and right tracks as stereo; otherwise all on both.">${[['auto', 'Auto'], ['both', 'Both'], ['left', 'Left'], ['right', 'Right']].map(([v, t]) => `<option value="${v}" ${(S.route[k] || 'auto') === v ? 'selected' : ''}>${t}</option>`).join('')}</select></div>
     <small title="${esc(`${d.stream.source}\n${d.cfg.reason}`)}">${esc(cfgText(d.cfg))} · ${esc(d.cfg.octets)} B · from ${esc(d.cfg.source)}</small>
     <small>${esc(d.stream.location)}${d.error || d.rejected || d.silent || d.stream.encrypted ? ' · ' : ''}${d.error ? `<span class="bad">${esc(d.error)}</span>` : d.rejected ? '<span class="bad">No frame decodes: frame size or bytes are wrong</span>' : d.silent ? '<span class="bad">Silent: settings may be wrong</span>' : d.stream.encrypted ? `<span class="bad">${$('rawEnc').checked ? 'Encrypted: playing ciphertext (noise)' : `Encrypted: muted, add the ${d.stream.big ? 'broadcast code' : 'LTK'} with Keys…`}</span>` : ''}</small>${d.error || d.rejected || d.silent || d.stream.encrypted ? '' : `<small class="frames">${frameSummary(d)}</small>`}</div>`).join('');
+  sizeAudioLanes();
+  $('audioLanes').scrollTop = scrolled;
   const ok = S.decoded.some(d => d.pcm.length);
   for (const id of ['play', 'stop', 'saveWav', 'saveKind']) $(id).disabled = !ok;
   traceState();
@@ -984,9 +1107,9 @@ $('audioCanvas').addEventListener('mousemove', e => {
   e.target.title = tip;
 });
 
-for (const b of document.querySelectorAll('.tab')) {
+for (const b of document.querySelectorAll('[data-tab]')) {
   b.addEventListener('click', () => {
-    for (const x of document.querySelectorAll('.tab')) { x.classList.toggle('active', x === b); x.setAttribute('aria-selected', x === b); }
+    for (const x of document.querySelectorAll('[data-tab]')) { x.classList.toggle('active', x === b); x.setAttribute('aria-selected', x === b); }
     const tab = b.dataset.tab;
     $('audioView').classList.toggle('hidden', tab !== 'audio');
     $('timingView').classList.toggle('hidden', tab !== 'timing');
@@ -997,6 +1120,7 @@ for (const b of document.querySelectorAll('.tab')) {
 
 function closeTrace() {
   timing.measure = audioView.measure = null;
+  listFollow.release(); timing.follow.release();
   pause();
   Object.assign(S, { model: null, rows: [], expanded: new Set(), sel: null, selIndex: undefined, pktItem: [], streams: [], decoded: [],
     traceEnd: 0, cursorT: null, playT: 0, fileName: '', mute: new Set(), route: {} });
@@ -1151,7 +1275,9 @@ async function openTrace(name, buf) {
   }
 }
 
-async function showPackets(name, packets, t0, live = false) {
+// mode: 'live' for each update of a capture, 'stopped' for the whole capture after it. Both keep the view where it was.
+async function showPackets(name, packets, t0, mode = '') {
+  const live = mode === 'live';
   const extensions = userExtensions(), entered = keyValues(keyKinds(userExtensions(), builtins()));
   const keys = more => {
     const out = {};
@@ -1167,48 +1293,58 @@ async function showPackets(name, packets, t0, live = false) {
     const derived = await derivedKeys(model);
     if (derived.length) { model = buildModel(packets, { keys: keys(derived), extensions }); addTraceKeys(derived); }
   }
-  const keep = live && S.model ? { t: S.sel?.it.t, title: S.sel?.it.title, pt: S.sel?.p?.t, dev: $('device').value } : null;
+  const keep = mode && S.model ? { dev: $('device').value,
+    ...remember(S.model.items, { sel: S.sel, expanded: S.expanded, topRow: S.rows[Math.floor($('body').scrollTop / ROW)] }) } : null;
   Object.assign(S, { model, fileName: name });
   if (!keep) Object.assign(S, { expanded: new Set(), sel: null, selIndex: undefined, cursorT: null, playT: 0, mute: new Set(), route: {} });
   S.pktItem = new Array(packets.length);
   for (const it of model.items) for (const p of it.packets) S.pktItem[p.index] = it;
   const last = packets[packets.length - 1];
+  const followTiming = !keep || timingFollows();
   S.traceEnd = last.t + last.dur;
   const devs = [...model.devices.values()].filter(d => d.name || d.listed).sort((a, b) => b.packets - a.packets);
   $('device').innerHTML = `<option value="">All Devices</option>${devs.map(d => `<option value="${d.addr}">${esc(d.label)}</option>`).join('')}`;
   $('fileName').textContent = name;
-  if (live) {
+  if (live || keep) {
     if (keep) $('device').value = keep.dev;
     // Audio while capturing: decode again with every poll (cheap next to the model). The view keeps following the end unless moved.
     const followAudio = !keep || audioView.origin + audioView.span >= S.liveAudioEnd - 1e9;
     S.streams = audioStreams(model, extraExtensions(), builtins());
     if (followAudio) { audioView.origin = packets[0].t; audioView.span = S.traceEnd - packets[0].t; }
     S.liveAudioEnd = S.traceEnd;
-    if (!keep) labelCodecMenu();
-    decodeAll(true);
+    if (!keep || !live) labelCodecMenu();
+    decodeAll(live);
     const body = $('body');
-    const follow = body.scrollTop + body.clientHeight >= body.scrollHeight - 2 * ROW;
-    // Item ids are positions, which move as the live window slides: find the selection by its start and title.
-    const it = keep?.t === undefined ? null : model.items.find(i => i.t === keep.t && i.title === keep.title);
-    S.sel = it ? { it, p: it.packets.find(q => q.t === keep.pt) || null, t: it.t } : null;
+    const follow = !keep || listFollow.follows(atListEnd());
+    if (keep) Object.assign(S, restore(model.items, keep));
     setupLanes();
     traceState();
     rebuildRows(true);
-    if (follow) { body.scrollTop = body.scrollHeight; renderRows(); }
+    if (follow) body.scrollTop = body.scrollHeight;
+    else {
+      body.scrollTop = rowIndex(S.rows, keep.topRow) * ROW + body.scrollTop % ROW;
+      listFollow.placed(body.scrollTop);
+    }
+    renderRows();
+    if (!keep) timing.span = LIVE_SPAN_PS;
+    if (followTiming) timing.origin = Math.max(packets[0].t, S.traceEnd - timing.span);
     timing.draw();
-    return;
+    if (live) return;
+    // The whole capture can hold keys that the last update did not have.
+    if (S.sel) showDetails(S.sel);
+  } else {
+    S.streams = audioStreams(model, extraExtensions(), builtins());
+    audio.offset = 0; audio.channels = null; audio.buffer = null;
+    setupLanes();
+    rebuildRows(false);
+    timing.origin = packets[0].t; timing.span = 5e11;
+    audioView.origin = 0; audioView.span = S.traceEnd;
+    labelCodecMenu();
+    decodeAll();
+    const first = S.rows.findIndex(r => r.it.cat === 'iso');
+    selectRow(first >= 0 ? first : 0);
   }
-  S.streams = audioStreams(model, extraExtensions(), builtins());
   showForgetPreset();
-  audio.offset = 0; audio.channels = null; audio.buffer = null;
-  setupLanes();
-  rebuildRows(false);
-  timing.origin = 0; timing.span = 5e11;
-  audioView.origin = 0; audioView.span = S.traceEnd;
-  labelCodecMenu();
-  decodeAll();
-  const first = S.rows.findIndex(r => r.it.cat === 'iso');
-  selectRow(first >= 0 ? first : 0);
   const bad = model.items.filter(i => i.cat === 'bg').length;
   status(`${name} — ${packets.length.toLocaleString()} packets in ${(S.traceEnd / 1e12).toFixed(2)} s, ${model.items.length.toLocaleString()} items (${bad.toLocaleString()} background), ` +
     `${S.streams.length} audio stream${S.streams.length === 1 ? '' : 's'}${keyText(model)} · opened in ${Math.round(performance.now() - t0)} ms`);
@@ -1231,6 +1367,7 @@ window.addEventListener('drop', async e => {
 });
 
 const LIVE_WINDOW_PS = 60e12;
+const LIVE_SPAN_PS = 2e12;
 const cap = { on: false, boards: [], packets: [], sent: new Set(), stats: [], timer: 0, name: '', lastN: 0, lastT: 0 };
 S.live = null;
 const FIRMWARE = 'firmware/';
@@ -1360,7 +1497,7 @@ async function pollCapture() {
         while (lo < hi) { const mid = (lo + hi) >> 1; if (cap.packets[mid].t < from) lo = mid + 1; else hi = mid; }
         const shown = cap.packets.slice(lo);
         shown.forEach((p, i) => { p.index = i; });
-        await showPackets(cap.name, shown, t, true);
+        await showPackets(cap.name, shown, t, 'live');
       }
       liveStatus();
     }
@@ -1407,8 +1544,8 @@ async function stopCapture() {
   cap.packets.forEach((p, i) => { p.index = i; });
   S.live = cap.packets;
   cap.packets = [];
-  closeTrace();
-  await showPackets(cap.name, S.live, performance.now());
+  pause();
+  await showPackets(cap.name, S.live, performance.now(), 'stopped');
 }
 
 if (native) {
@@ -1486,18 +1623,23 @@ if (native) {
 
 new ResizeObserver(() => { if (S.model) renderRows(); }).observe($('body'));
 
-for (const [id, prop, axis, min, max] of [['splitV', '--side', 'x', 380, 0.5], ['splitH', '--bottom', 'y', 150, 0.6]]) {
+// size: how wide or high the panel is with the pointer there. Audio and Timing share the width of their lane names.
+for (const [bars, prop, axis, min, max, size] of [
+  ['#splitV', '--side', 'x', 380, 0.5, (e, r) => r.right - e.clientX - 2],
+  ['#splitH', '--bottom', 'y', 150, 0.6, (e, r) => r.bottom - e.clientY - 2],
+  ['#splitData', '--data', 'y', 60, 0.7, (e, r) => r.bottom - e.clientY - 2 - $('dataTitle').offsetHeight],
+  ['.split-lanes', '--lanes', 'x', 100, 0.6, (e, r) => e.clientX - r.left],
+]) for (const bar of document.querySelectorAll(bars)) {
   const layout = document.querySelector('.layout'), saved = +localStorage.getItem(`opensnout${prop}`);
   if (saved) layout.style.setProperty(prop, `${saved}px`);
-  $(id).addEventListener('pointerdown', e => {
+  bar.addEventListener('pointerdown', e => {
     e.preventDefault();
-    const bar = $(id), r = layout.getBoundingClientRect();
+    const r = layout.getBoundingClientRect();
     bar.setPointerCapture(e.pointerId);
     document.body.classList.add('resizing');
     document.body.style.cursor = axis === 'x' ? 'col-resize' : 'row-resize';
     const move = ev => {
-      const size = axis === 'x' ? r.right - ev.clientX - 2 : r.bottom - ev.clientY - 2;
-      const px = Math.round(Math.max(min, Math.min((axis === 'x' ? r.width : r.height) * max, size)));
+      const px = Math.round(Math.max(min, Math.min((axis === 'x' ? r.width : r.height) * max, size(ev, r))));
       layout.style.setProperty(prop, `${px}px`);
       localStorage.setItem(`opensnout${prop}`, px);
     };
@@ -1505,7 +1647,7 @@ for (const [id, prop, axis, min, max] of [['splitV', '--side', 'x', 380, 0.5], [
     bar.addEventListener('pointermove', move);
     bar.addEventListener('pointerup', up, { once: true });
   });
-  $(id).addEventListener('dblclick', () => { layout.style.removeProperty(prop); localStorage.removeItem(`opensnout${prop}`); });
+  bar.addEventListener('dblclick', () => { layout.style.removeProperty(prop); localStorage.removeItem(`opensnout${prop}`); });
 }
 
 document.body.classList.toggle('native', !!native);
@@ -1535,6 +1677,7 @@ systemDark.addEventListener('change', applyTheme);
 applyTheme();
 $('welcomeOpen').addEventListener('click', () => $('file').click());
 
+const showList = name => document.querySelector(`[data-list="${name}"]`).click();
 const showTab = name => document.querySelector(`.tab[data-tab="${name}"]`).click();
 const toggleDetails = () => {
   document.body.classList.toggle('no-side');
@@ -1543,7 +1686,7 @@ const toggleDetails = () => {
 };
 if (localStorage.getItem('opensnout.details') === 'hidden') document.body.classList.add('no-side');
 const shortcuts = {
-  o: () => $('file').click(), s: () => { if (!$('saveBtn').disabled) $('saveBtn').click(); }, f: () => $('search').focus(), 1: () => showTab('audio'), 2: () => showTab('timing'),
+  o: () => $('file').click(), s: () => { if (!$('saveBtn').disabled) $('saveBtn').click(); }, f: () => $('search').focus(), 1: () => showTab('audio'), 2: () => showTab('timing'), 3: () => showList('items'), 4: () => showList('packets'),
   'shift+k': () => $('keysBtn').click(), 'shift+e': () => $('extBtn').click(), 'alt+i': toggleDetails,
 };
 if (!native) {
@@ -1563,6 +1706,12 @@ async function copyText(text) {
   status(`Copied ${text.length > 60 ? `${text.slice(0, 57)}…` : text}`);
 }
 
+const shownView = () => ($('timingView').classList.contains('hidden') ? audioView : timing);
+const zoomKey = /Mac/.test(navigator.platform) ? '⌘' : 'Ctrl';
+for (const [id, k, name] of [['zoomIn', 0.5, 'Zoom in'], ['zoomOut', 2, 'Zoom out']]) {
+  $(id).title = `${name} (pinch, or hold ${zoomKey} and scroll)`;
+  $(id).addEventListener('click', () => shownView().zoom(k));
+}
 const menuApi = window.__TAURI__?.menu;
 if (menuApi) {
   const item = (text, action, accelerator) => ({ text, action, accelerator });
@@ -1580,6 +1729,8 @@ if (menuApi) {
     { text: 'Edit', items: [{ item: 'Undo' }, { item: 'Redo' }, sep, { item: 'Cut' }, { item: 'Copy' }, { item: 'Paste' }, { item: 'SelectAll' }, sep, item('Find…', shortcuts.f, 'CmdOrCtrl+F')] },
     { text: 'View', items: [
       item('Audio', shortcuts[1], 'CmdOrCtrl+1'), item('Timing', shortcuts[2], 'CmdOrCtrl+2'), sep,
+      item('Items', shortcuts[3], 'CmdOrCtrl+3'), item('Packets', shortcuts[4], 'CmdOrCtrl+4'), sep,
+      item('Zoom In', () => shownView().zoom(0.5), 'CmdOrCtrl+='), item('Zoom Out', () => shownView().zoom(2), 'CmdOrCtrl+-'), item('Zoom to Fit', () => shownView().fit(), 'CmdOrCtrl+0'), sep,
       item('Show or Hide Details', toggleDetails, 'Alt+CmdOrCtrl+I'), sep, { item: 'Fullscreen' },
     ] },
     { text: 'Trace', items: [

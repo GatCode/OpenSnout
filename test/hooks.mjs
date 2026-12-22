@@ -143,7 +143,7 @@ assert.equal(model.items.at(-2).title, 'Unknown access address');
 assert.deepEqual([model.items.at(-1).title, model.decoded.at(-1).fields[0].value], ['Demo Beacon', '90'], 'advPdu() decodes an own advertising PDU type');
 
 const laneNames = model.lanes.map(l => l.label);
-assert.deepEqual(laneNames.slice(-4), ['Demo', '"Demo Source" C0:11:22:33:44:55', 'Other advertisers', 'Undetermined'], 'user lanes before the advertising lanes');
+assert.deepEqual(laneNames.slice(-4), ['Demo', '"Demo Source" C0:11:22:33:44:55', 'No advertiser address', 'Undetermined'], 'user lanes before the advertising lanes');
 assert.ok(train.every(it => model.lanes.findIndex(l => l.test(it)) === laneNames.indexOf('Demo')));
 
 const [stream] = audioStreams(model);
@@ -274,4 +274,15 @@ assert.deepEqual(itemDetails(brokenModel, { ...unknownItem, ext: broken }, null)
 assert.ok(['ad():', 'discover():', 'details():', 'keys.parse():'].every(hook => broken.errors.some(e => e.startsWith(hook))), broken.errors.join('; '));
 
 console.log(`${model.items.length} items, ${train.length} Demo PDUs, ${watch.length} links watched`);
+
+// Every advertiser gets a lane, those with a name first, the others in the order they were heard.
+const adverts = Array.from({ length: 12 }, (_, i) => {
+  const name = i === 9 ? [3, 0x09, 0x48, 0x69] : [], pdu = [0x42, 6 + name.length, i, 0, 0, 0, 0, 0xc0, ...name], air = Uint8Array.from([...le(ADV_AA, 4), ...withCrc(pdu, ADV_CRC_INIT)]);
+  return { index: i, t: (i + 1) * 1e9, dur: airTimePs(0, air.length), rf: 0, flags: 0, sigA: 0, sigB: 0, aa: ADV_AA, fo: 0, phy: 0, air };
+});
+const crowd = buildModel(adverts).lanes.map(l => l.label);
+assert.equal(crowd.length, 13, 'twelve advertisers and Undetermined');
+assert.match(crowd[0], /^"Hi" /, 'the named one is first');
+assert.match(crowd[1], /:00 /, 'then the first one heard');
+assert.ok(!crowd.includes('No advertiser address'), 'no lane for packets that are not there');
 console.log('ok');

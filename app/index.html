@@ -116,9 +116,11 @@
 
 <main class="layout">
   <section class="pane overview">
-    <div class="pane-title">Low Energy Overview <span id="count" class="muted"></span></div>
+    <div class="pane-title">Low Energy Overview <span id="count" class="muted"></span><div class="segmented" role="group" aria-label="List"><button class="tab active" data-list="items" aria-pressed="true" title="Group the packets that belong together">Items</button><button class="tab" data-list="packets" aria-pressed="false" title="Show every packet on its own row">Packets</button></div></div>
     <div class="table-head" id="head" role="row"></div>
     <div class="table-body" id="body" tabindex="0" role="grid" aria-label="Low Energy Overview" aria-rowcount="0"><div id="spacer"></div><div id="rows"></div></div>
+    <p class="placeholder" id="noRows" role="status" hidden>No Matches</p>
+    <button id="newest" hidden title="Follow the capture again">↓ Newest</button>
     <div class="welcome" id="welcome">
       <img src="assets/icon.svg" alt="">
       <h2>Open a Bluetooth LE Trace</h2>
@@ -132,7 +134,8 @@
   <section class="pane side">
     <div class="pane-title">Details</div>
     <div id="details" class="details"><p class="placeholder">No Selection</p></div>
-    <div class="pane-title">Data</div>
+    <div class="split" id="splitData" title="Drag to resize"></div>
+    <div class="pane-title" id="dataTitle">Data</div>
     <div id="hex" class="hex"><p class="placeholder">No Selection</p></div>
   </section>
 
@@ -161,6 +164,7 @@
           <option value="csv" title="One row per frame: stream, time, received / concealed / muted, bytes">Frame report</option>
         </select><button id="saveWav" disabled>Save</button></span>
       </span>
+      <div class="zoom" role="group" aria-label="Zoom"><button class="tb" id="zoomOut" aria-label="Zoom out"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14M5 7h4"/></svg></button><button class="tb" id="zoomIn" aria-label="Zoom in"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14M5 7h4M7 5v4"/></svg></button></div>
     </div>
     <div id="manualCodec" class="manual" hidden>
       <b>Manual Codec</b>
@@ -174,8 +178,8 @@
       <input id="presetName" placeholder="Preset name" size="12">
       <button id="savePreset" title="Use these settings for every stream with the same codec ID and SDU size and interval, in this and later traces">Save Preset</button>
     </div>
-    <div class="view hidden" id="audioView"><div class="lanes" id="audioLanes"></div><canvas id="audioCanvas" role="img" aria-label="Audio waveforms. Click to move the playhead. Drag to measure, Ctrl-drag, Option-drag or scroll sideways to pan."></canvas><p class="placeholder">No Audio Streams</p></div>
-    <div class="view" id="timingView"><div class="lanes" id="timingLanes"></div><canvas id="timingCanvas" role="img" aria-label="Packet timing per lane. Click a packet to select it. Drag to measure, drag a measurement edge to adjust it, Ctrl-drag, Option-drag or scroll sideways to pan."></canvas><p class="placeholder">No Trace Open</p></div>
+    <div class="view hidden" id="audioView"><div class="lanes" id="audioLanes"></div><canvas id="audioCanvas" role="img" aria-label="Audio waveforms. Click to move the playhead. Drag to measure, Ctrl-drag, Option-drag or scroll sideways to pan, scroll up and down to reach all lanes, pinch to zoom."></canvas><div class="split-lanes" title="Drag to resize"></div><p class="placeholder">No Audio Streams</p></div>
+    <div class="view" id="timingView"><div class="lanes" id="timingLanes"></div><canvas id="timingCanvas" role="img" aria-label="Packet timing per lane. Click a packet to select it. Drag to measure, drag a measurement edge to adjust it, Ctrl-drag, Option-drag or scroll sideways to pan, scroll up and down to reach all lanes, pinch to zoom."></canvas><div class="split-lanes" title="Drag to resize"></div><p class="placeholder">No Trace Open</p></div>
   </section>
 </main>
 <footer class="status"><span id="status">Ready</span><span id="viewInfo"></span><span id="appVersion"></span></footer>

@@ -1,5 +1,6 @@
 use crate::sniff::{Packet, Receiver, Watch, FS};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
@@ -198,6 +199,82 @@ pub struct BoardStats {
 pub struct Shared {
     pub packets: Vec<Value>,
     pub boards: Vec<BoardStats>,
+    /// How far each board is decoded, in capture time
+    decoded_ps: Vec<f64>,
+    heard: VecDeque<Heard>,
+    /// Packets with a bad CRC, and how far every board must be decoded before they are shown
+    held: Vec<(Heard, f64, Value)>,
+}
+
+#[derive(Clone, Copy)]
+struct Heard {
+    board: usize,
+    t_ps: f64,
+    rf: u8,
+    aa: u32,
+    rssi_dbfs: f32,
+}
+
+/// 40 MHz: a board samples 40 MHz, so a strong packet this far away folds into its half of the band, some 15 to 20 dB weaker.
+const FOLD_RF_CHANNELS: u8 = 20;
+/// The two boards time the same packet a few microseconds apart. One board times it the same on every channel.
+const FOLD_TOLERANCE_PS: f64 = 50e6;
+const SAME_BOARD_TOLERANCE_PS: f64 = 2e6;
+/// Counted from when a packet was found, not from its own time: packets of a newly watched link are up to 2 s old. The other
+/// board finds them, or the rest of a packet of up to 2.2 ms, within its next blocks.
+const HOLD_PS: f64 = 5e9;
+/// A board this far behind, such as one that stopped, is not waited for.
+const MAX_LAG_PS: f64 = 1e12;
+/// Covers the 2 s that the receivers catch up on, and the longest wait.
+const HEARD_PS: f64 = 4e12;
+
+impl Heard {
+    /// A strong packet is also heard on other channels: folded by 40 MHz on the other board, or as a faint copy on the same board.
+    /// The copy keeps the access address, but the packet was whitened for its own channel, so the CRC of the copy fails.
+    fn is_ghost_of(&self, other: &Heard) -> bool {
+        let apart_ps = (other.t_ps - self.t_ps).abs();
+        let same_moment = if other.board == self.board {
+            other.rf != self.rf && apart_ps < SAME_BOARD_TOLERANCE_PS
+        } else {
+            other.rf.abs_diff(self.rf) == FOLD_RF_CHANNELS && apart_ps < FOLD_TOLERANCE_PS
+        };
+        other.aa == self.aa && same_moment && other.rssi_dbfs > self.rssi_dbfs
+    }
+}
+
+impl Shared {
+    fn new(boards: Vec<BoardStats>) -> Self {
+        Shared { decoded_ps: vec![f64::NEG_INFINITY; boards.len()], boards, ..Default::default() }
+    }
+
+    /// Takes the packets that board `i` found, now that it is decoded up to `decoded_ps`. Sample 0 was at `offset_ps`.
+    fn add(&mut self, i: usize, offset_ps: f64, decoded_ps: f64, found: impl Iterator<Item = Packet>) {
+        for p in found {
+            let t_ps = offset_ps + p.pos as f64 * 1e12 / FS;
+            let heard = Heard { board: i, t_ps, rf: p.rf, aa: p.aa, rssi_dbfs: p.rssi_dbfs };
+            self.heard.push_back(heard);
+            if p.crc_ok {
+                self.boards[i].packets += 1;
+                self.packets.push(to_json(&p, t_ps, i));
+            } else {
+                self.held.push((heard, decoded_ps + HOLD_PS, to_json(&p, t_ps, i)));
+            }
+        }
+        self.decoded_ps[i] = decoded_ps;
+        let newest = self.decoded_ps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let all_decoded = self.decoded_ps.iter().copied().fold(f64::INFINITY, f64::min).max(newest - MAX_LAG_PS);
+        let (ready, held) = std::mem::take(&mut self.held).into_iter().partition(|(_, until_ps, _)| *until_ps < all_decoded);
+        self.held = held;
+        for (h, _, json) in ready {
+            if !self.heard.iter().any(|other| h.is_ghost_of(other)) {
+                self.boards[h.board].packets += 1;
+                self.packets.push(json);
+            }
+        }
+        while self.heard.front().is_some_and(|h| h.t_ps < newest - HEARD_PS) {
+            self.heard.pop_front();
+        }
+    }
 }
 
 pub struct Capture {
@@ -210,10 +287,8 @@ pub struct Capture {
 impl Capture {
     pub fn start(boards: Vec<(String, i32)>, watch: Watch) -> Result<Capture, String> {
         let stop = Arc::new(AtomicBool::new(false));
-        let shared = Arc::new(Mutex::new(Shared {
-            boards: boards.iter().map(|(a, c)| BoardStats { addr: a.clone(), center: *c, ..Default::default() }).collect(),
-            ..Default::default()
-        }));
+        let stats = boards.iter().map(|(a, c)| BoardStats { addr: a.clone(), center: *c, ..Default::default() }).collect();
+        let shared = Arc::new(Mutex::new(Shared::new(stats)));
         let t0 = Instant::now();
         let mut capture = Capture { stop, shared, watch, threads: vec![] };
         // Fixed gain, not AGC: the AGC watches all 40 MHz and steps the gain when another packet starts, which breaks the packet on air.
@@ -231,21 +306,39 @@ impl Capture {
             )
             .map_err(|e| format!("{addr} did not accept its settings: {e}"))?;
         }
-        for (i, (addr, center)) in boards.into_iter().enumerate() {
-            let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
-            enlarge_receive_buffer(&sock);
-            sock.set_read_timeout(Some(UDP_POLL_TIMEOUT)).map_err(|e| e.to_string())?;
-            if let Err(e) = start_board(&addr, &sock) {
-                stop_board(&addr);
-                return Err(e);
+        // All at once, so that no part of the band is missing at the start of the capture.
+        let start = |i: usize, board| capture.start_streaming(i, board, t0);
+        let started: Vec<_> = std::thread::scope(|scope| {
+            let starts: Vec<_> = boards.iter().enumerate().map(|(i, board)| scope.spawn(move || start(i, board))).collect();
+            starts.into_iter().map(|s| s.join().unwrap_or_else(|_| Err("A board did not start".into()))).collect()
+        });
+        let mut failed = None;
+        for start in started {
+            match start {
+                Ok(threads) => capture.threads.extend(threads),
+                Err(e) => failed = failed.or(Some(e)),
             }
-            let (tx, rx) = sync_channel(QUEUE_BLOCKS);
-            let (stop, shared, watch) = (capture.stop.clone(), capture.shared.clone(), capture.watch.clone());
-            let decoder_shared = shared.clone();
-            capture.threads.push(std::thread::spawn(move || receive(i, &addr, sock, t0, &stop, &shared, tx)));
-            capture.threads.push(std::thread::spawn(move || decode(i, center, &decoder_shared, watch, rx)));
         }
-        Ok(capture)
+        // Dropping the capture stops the boards that did start.
+        failed.map_or(Ok(capture), Err)
+    }
+
+    fn start_streaming(&self, i: usize, (addr, center): &(String, i32), t0: Instant) -> Result<[JoinHandle<()>; 2], String> {
+        let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+        enlarge_receive_buffer(&sock);
+        sock.set_read_timeout(Some(UDP_POLL_TIMEOUT)).map_err(|e| e.to_string())?;
+        if let Err(e) = start_board(addr, &sock) {
+            stop_board(addr);
+            return Err(e);
+        }
+        let (tx, rx) = sync_channel(QUEUE_BLOCKS);
+        let (addr, center) = (addr.clone(), *center);
+        let (stop, shared, watch) = (self.stop.clone(), self.shared.clone(), self.watch.clone());
+        let decoder_shared = shared.clone();
+        Ok([
+            std::thread::spawn(move || receive(i, &addr, sock, t0, &stop, &shared, tx)),
+            std::thread::spawn(move || decode(i, center, &decoder_shared, watch, rx)),
+        ])
     }
 }
 
@@ -453,11 +546,8 @@ fn decode(i: usize, center: i32, shared: &Mutex<Shared>, watch: Watch, blocks: s
         let b = &mut s.boards[i];
         b.datagrams += block.datagrams;
         b.lost += block.lost;
-        b.packets += found.len() as u64;
-        for p in found.drain(..) {
-            let t_ps = block.offset_ps + p.pos as f64 * 1e12 / FS;
-            s.packets.push(to_json(&p, t_ps, i));
-        }
+        let decoded_ps = block.offset_ps + block.end() as f64 * 1e12 / FS;
+        s.add(i, block.offset_ps, decoded_ps, found.drain(..));
     }
 }
 
@@ -485,6 +575,38 @@ mod tests {
             c.arrived(1e12 + end as f64 * 1e12 / FS + floor_ps + jitter + stall, end);
         }
         assert!((c.offset_ps() - (1e12 + floor_ps)).abs() < 1e6, "offset {} µs from the floor", (c.offset_ps() - 1e12 - floor_ps) / 1e6);
+    }
+
+    #[test]
+    fn drops_ghosts_of_strong_packets() {
+        let sample = |us: f64| (us * FS / 1e6) as u64;
+        let packet =
+            |us, rf, rssi_dbfs, crc_ok| Packet { pos: sample(us), rf, aa: 1, phy: 0, air: vec![rf], rssi_dbfs, fo_khz: 0.0, crc_ok };
+        let mut s = Shared::new(vec![BoardStats::default(), BoardStats::default()]);
+        let shown = |s: &Shared| s.packets.iter().map(|p| (p[0].as_f64().unwrap() / 1e6, p[1].as_u64().unwrap())).collect::<Vec<_>>();
+        // The other board decodes first: its bad packets wait.
+        let high = [packet(1005.0, 32, -21.0, false), packet(2000.0, 32, -21.0, false), packet(3000.0, 32, -21.0, false)];
+        s.add(1, 0.0, 20e9, high.into_iter());
+        assert!(shown(&s).is_empty());
+        // Folded from a good and from a bad packet, and a faint copy on the same board (channel 16); one too far in time, and one that is louder than its counterpart.
+        let low = [
+            packet(1000.0, 12, -3.0, true),
+            packet(1995.0, 12, -3.0, false),
+            packet(2900.0, 12, -3.0, true),
+            packet(3001.0, 12, -30.0, true),
+            packet(1000.0, 16, -23.0, false),
+        ];
+        s.add(0, 0.0, 20e9, low.into_iter());
+        assert_eq!(shown(&s).len(), 3);
+        s.add(0, 0.0, 30e9, std::iter::empty());
+        s.add(1, 0.0, 30e9, std::iter::empty());
+        assert_eq!(shown(&s), [(1000.0, 12), (2900.0, 12), (3001.0, 12), (3000.0, 32), (1995.0, 12)]);
+        assert_eq!((s.boards[0].packets, s.boards[1].packets), (4, 1));
+        // A board that stopped does not hold the other one's packets back for good.
+        s.add(1, 0.0, 40e9, [packet(35_000.0, 30, -21.0, false)].into_iter());
+        assert_eq!(s.packets.len(), 5);
+        s.add(1, 0.0, 2e12, std::iter::empty());
+        assert_eq!(s.packets.len(), 6);
     }
 
     /// A board that never answers "start", and streams only if told to. Returns its address and the operations it received.
@@ -550,6 +672,16 @@ mod tests {
         let e = Capture::start(vec![(addr.clone(), 2421)], crate::sniff::new_watch()).err().unwrap();
         assert!(e.starts_with(&format!("{addr} did not start streaming")), "{e}");
         assert_eq!(*ops.lock().unwrap(), ["stop", "configure", "start", "stop"]);
+    }
+
+    #[test]
+    fn a_board_that_fails_to_start_stops_the_others() {
+        let (good, bad) = (silent_board(true), silent_board(false));
+        let e = Capture::start(vec![(good.0, 2421), (bad.0.clone(), 2461)], crate::sniff::new_watch()).err().unwrap();
+        assert!(e.starts_with(&format!("{} did not start streaming", bad.0)), "{e}");
+        for ops in [good.1, bad.1] {
+            assert_eq!(*ops.lock().unwrap(), ["stop", "configure", "start", "stop"]);
+        }
     }
 
     #[test]

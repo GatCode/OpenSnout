@@ -11,6 +11,7 @@ const OPENSNOUT_TXT_NAME = /^aa=([0-9a-f]{8}) rf=(\d+) phy=(\d)$/;
 const WHITENING_POLYNOMIAL_TAPS = 0x44;
 const WHITENING_SEED_BIT = 0x40;
 const ACCESS_ADDRESS_SIZE = 4;
+const PDU_HEADER_SIZE = 2;
 const PDU_HEADER_AND_CRC_SIZE = 5;
 const RF_CHANNEL_COUNT = 40;
 const PLACEHOLDER_RF = 1;
@@ -125,10 +126,10 @@ function buildPackets(list, candidates) {
   let lastPrimary = null;
   for (const r of list) {
     const n = r.pdu.length;
-    if (n < PDU_HEADER_AND_CRC_SIZE) continue;
+    const ownCapture = r.whitened && OPENSNOUT_TXT_NAME.exec(r.name);
+    if (n < (ownCapture ? PDU_HEADER_SIZE : PDU_HEADER_AND_CRC_SIZE)) continue;
     const air = new Uint8Array(ACCESS_ADDRESS_SIZE + n);
     let hit = null, rf = PLACEHOLDER_RF, known = false;
-    const ownCapture = r.whitened && OPENSNOUT_TXT_NAME.exec(r.name);
     if (ownCapture) {
       rf = +ownCapture[2];
       known = true;

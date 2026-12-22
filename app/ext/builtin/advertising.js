@@ -4,7 +4,6 @@ import { pduNode } from '../../lib/format.js';
 const ADV_EVENT_PS = 15e9;
 const EXTENDED_ADVERTISING_TYPES = new Set(['AUX_ADV_IND', 'ADV_EXT_IND', 'AUX_SCAN_RSP', 'AUX_CHAIN_IND']);
 const SCAN_TYPES = new Set(['SCAN_REQ', 'AUX_SCAN_REQ', 'SCAN_RSP']);
-const MAX_NAMED_ADVERTISER_LANES = 6;
 const PDU_TYPE_MASK = 0x0f;
 
 export const communication = (model, api, a) => (a ? `${model.bigs?.some(b => b.advA === a) ? 'Central: ' : ''}${api.label(a)}` : '');
@@ -51,7 +50,7 @@ function advertisingPacket(p, api) {
 function periodicPacket(p, s, api) {
   const { model } = api.state;
   if (model.crc[p.index] !== 'ok') {
-    api.item(p, { cat: 'bg', title: 'Periodic (CRC error)', app: 'LE-LL', comm: communication(model, api, s.advA), status: 'CRC error' });
+    api.item(p, { cat: 'bg', title: model.crc[p.index] === 'short' ? 'Periodic (truncated)' : 'Periodic (CRC error)', app: 'LE-LL', comm: communication(model, api, s.advA), status: model.crc[p.index] === 'short' ? 'Truncated' : 'CRC error' });
     return;
   }
   const d = model.decoded[p.index];
@@ -116,10 +115,14 @@ export default {
   },
   lanes(model) {
     const taken = new Set(model.bigs?.map(b => b.advA));
-    const named = [...model.devices.values()].filter(d => d.name && !taken.has(d.addr)).sort((x, y) => y.packets - x.packets).slice(0, MAX_NAMED_ADVERTISER_LANES);
+    const isAdvertising = it => it.cat === 'adv' || it.cat === 'periodic', heard = new Set();
+    let anonymous = false;
+    for (const it of model.items) if (isAdvertising(it)) { if (!it.advA) anonymous = true; else if (!taken.has(it.advA)) heard.add(it.advA); }
+    const named = a => (model.devices.get(a)?.name ? 1 : 0);
     return [
-      ...named.map(d => ({ label: d.label, sub: 'Advertising', test: it => it.advA === d.addr && (it.cat === 'adv' || it.cat === 'periodic') })),
-      { label: 'Other advertisers', sub: '', test: it => it.cat === 'adv' || it.cat === 'periodic' },
+      // Otherwise in the order they were heard, not by packet count: rows would swap places during a live capture.
+      ...[...heard].sort((x, y) => named(y) - named(x)).map(a => ({ label: model.devices.get(a)?.label ?? a, sub: 'Advertising', test: it => it.advA === a && isAdvertising(it) })),
+      ...(anonymous ? [{ label: 'No advertiser address', sub: 'Advertising', test: isAdvertising }] : []),
     ];
   },
 };

@@ -247,8 +247,8 @@ export function linkFields(pkt, crcState, crcBytes = BLE_CRC.bits / 8) {
   return [
     F('Channel', pkt.noChannel ? 'Not in the export' : `${ch} (${2402 + 2 * pkt.rf} MHz)`, -1, 0),
     F('PHY', PHY[pkt.phy] || pkt.phy, -1, 0),
-    F('Signal (raw)', `${pkt.sigA} / ${pkt.sigB}`, -1, 0),
-    F('Frequency offset (raw)', pkt.fo, -1, 0),
+    pkt.rssi ? F('Signal', `${pkt.rssi.toFixed(1)} ${pkt.live ? 'dBFS' : 'dBm'}`, -1, 0) : F('Signal (raw)', `${pkt.sigA} / ${pkt.sigB}`, -1, 0),
+    pkt.live ? F('Frequency offset', `${pkt.fo} kHz`, -1, 0) : F('Frequency offset (raw)', pkt.fo, -1, 0),
     F('Duration', `${(pkt.dur / 1e6).toFixed(3)} µs`, -1, 0),
     F('Access Address', `0x${pkt.aa.toString(16).toUpperCase().padStart(8, '0')}`, 0, 4),
     F('CRC', crcState === 'ok' ? 'Good' : crcState === 'bad' ? 'Bad' : 'Not received', pkt.air.length >= 6 + crcBytes ? 6 + pkt.air[5] : -1, crcBytes),

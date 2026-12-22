@@ -27,6 +27,8 @@
 | `app/lib/userext.js` | Loads extensions written in the in-app editor, with every call guarded |
 | `test/userext.mjs` | Self-check for editor extensions: template, syntax errors, throwing `match` |
 | `test/hooks.mjs` | Self-check for every protocol hook, the observe rule, details, keys, replace, per-link CRC and whitening, live packets, and links recovered from CSV, XML and TXT exports |
+| `test/rows.mjs` | Self-check for the list: items or single packets, filters, search |
+| `test/follow.mjs` | Self-check for following a live capture: holding still on a selection, keeping the list's place |
 | `test/route.mjs` | Self-check for the speaker routing rules |
 | `test/reframe.mjs` | Self-check against a trace: BIS packets with a wrong length are reframed, pass their CRC and match the copies received directly |
 | `test/trace.mjs` | Helper: finds a sample trace or skips the test |
@@ -34,7 +36,7 @@
 | `test/pcap.mjs` | Self-check for `.pcap` and `.pcapng` reading: both byte orders, timestamp resolutions, whitening, signal, link-type errors, and the round trip of a `.btt` trace |
 | `test/robust.mjs` | Self-check for hostile input: a `.btt` block loop, audio gaps and ISO interval 0, decoders that throw, and non-numeric `.snout` columns |
 | `app/lib/live.js` | Live capture: receiver packets to OpenSnout packets, access addresses to listen for, TXT saving |
-| `test/live.mjs` | Self-check for live capture: a trace replayed as the receivers report it, and the TXT round trip |
+| `test/live.mjs` | Self-check for live capture: a trace replayed as the receivers report it, with its CRC errors and truncated packets, and the TXT round trip |
 | `src-tauri/src/sniff.rs` | BLE receiver for 40 MSa/s I/Q: channelizer, GFSK demodulator, CRC (`cargo test` covers it) |
 | `src-tauri/src/board.rs` | ESP32-S31 board control, discovery and UDP streaming |
 | `src-tauri/src/flash.rs` | Firmware install over the UART port (espflash) |

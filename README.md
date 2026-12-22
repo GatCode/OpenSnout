@@ -86,7 +86,7 @@ With a strong signal, OpenSnout gets close. In a side-by-side test with an Ellis
 Limits of OpenSnout:
 
 - **A missing packet proves nothing.** With a weak signal, whole channels can go silent. Keep the device under test close to the boards.
-- **Live capture may drop packets with CRC errors.**
+- **Live capture shows CRC errors only where it hears the packet.** A damaged preamble or access address still hides a packet.
 - **Signal levels are not calibrated.**
 
 For qualification, range or coexistence tests, use a professional analyzer.
@@ -151,7 +151,7 @@ By default, the server's tools open and save files only in your home folder. Ext
 
 **Next**
 
-- Show packets with CRC errors in live capture, marked as errors
+- ~~Show packets with CRC errors in live capture, marked as errors~~
 - Follow connections that were already running when the capture started
 - Bluetooth Coded PHY (long range) in live capture
 - Open Nordic nRF Sniffer captures (link type 272) and HCI logs

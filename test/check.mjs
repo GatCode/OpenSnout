@@ -19,10 +19,10 @@ console.log('items by category', cats, 'shown (no background):', model.items.len
 
 assert.equal(model.bigs.length, 1);
 const bi = model.bigs[0].info;
-const shownByEllisysInIsocSduDetails = [5000, 274, 3, 1, 0, 3, 2, 822, 20, 5000, 20, 1, 0];
+const expectedBigInfo = [5000, 274, 3, 1, 0, 3, 2, 822, 20, 5000, 20, 1, 0];
 assert.deepEqual(
   [bi.isoIntervalUs, bi.subIntervalUs, bi.nse, bi.bn, bi.pto, bi.irc, bi.numBis, bi.bisSpacingUs, bi.maxPdu, bi.sduIntervalUs, bi.maxSdu, bi.phy, bi.framed],
-  shownByEllisysInIsocSduDetails,
+  expectedBigInfo,
 );
 const dev = model.devices.get('0B:15:32:23:D5:6F');
 assert.equal(dev?.name, 'GRPTLK Broadcaster');

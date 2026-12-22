@@ -157,7 +157,7 @@ function aclPacket(p, conn, info, api) {
 }
 
 function aclPacketItem(p, ci, st, base, group, api) {
-  if (ci.crc !== 'ok') { (st.group ? api.add(st.group, p) : group('empty', 'Empty LE Packets')); return; }
+  if (ci.crc !== 'ok') { (st.group ? api.add(st.group, p) : group('aclbad', 'LE Packets with errors')); return; }
   if (ci.retrans && ci.len && st.last?.[ci.dir]) { api.add(st.last[ci.dir], p); st.last[ci.dir].retries = (st.last[ci.dir].retries || 0) + 1; return; }
   if (ci.result) {
     st.group = null;
@@ -230,6 +230,7 @@ export default {
       if (!it.conn || it.cis || !it.kind) continue;
       finishGroup(it);
       if (it.kind === 'enc') it.status = 'Encrypted';
+      if (it.kind === 'aclbad') it.status = 'CRC error';
     }
   },
   lanes(model) {

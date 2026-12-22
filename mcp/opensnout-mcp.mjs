@@ -19,7 +19,7 @@ import { BANDS, livePacket, watchList, toTxt } from '../app/lib/live.js';
 import { isSnout, readSnout, writeSnout } from '../app/lib/snout.js';
 import { isPcap, readPcap, toPcap } from '../app/lib/pcap.js';
 
-const VERSION = '0.1.2';
+const VERSION = '0.1.3';
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const MAX_LIMIT = 500;
 const POLL_MS = 1000;

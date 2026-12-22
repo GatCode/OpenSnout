@@ -24,7 +24,7 @@ const LAST_RF_MHZ: i32 = 2480;
 const RF_SPACING_MHZ: i32 = 2;
 const MAX_BIN_OFFSET_MHZ: i32 = 19;
 
-const TRIGGER_OVER_NOISE: f32 = 5.0;
+const TRIGGER_OVER_NOISE: f32 = 3.0;
 const POWER_SMOOTHING: f32 = 0.25;
 const NOISE_SMOOTHING: f32 = 1.0 / 4096.0;
 const HOLD_SAMPLES_16_US: u16 = 64;
@@ -72,6 +72,23 @@ const SOFT_LIMIT: f32 = i8::MAX as f32;
 const CATCH_UP_WINDOW_SAMPLES: u64 = 2 * FS as u64;
 const CATCH_UP_MAX_BURSTS: usize = 8192;
 const CATCH_UP_MAX_BYTES: usize = 16 << 20;
+
+/// Wrong bits accepted in the access address of a known link. Such a packet counts only if its CRC is good.
+const MAX_AA_ERRORS: u32 = 2;
+const AA_PARTS: usize = MAX_AA_ERRORS as usize + 1;
+const AA_PART_BITS: u32 = 11;
+/// Samples kept per channel: preamble and access address at 4 samples per symbol, and some room.
+const IQ_HISTORY: usize = 256;
+/// The detector compares 3 symbols at a time. A Gaussian pulse also reaches in from the symbol before and after: 5 bits.
+const DETECT_SYMBOLS: usize = 3;
+const DETECT_PATTERNS: usize = 1 << (DETECT_SYMBOLS + 2);
+const DETECT_MAX_POINTS: usize = DETECT_SYMBOLS * SAMPLES_PER_SYMBOL_1M as usize + 1;
+const MIDDLE_BIT: usize = 2;
+/// The low-pass filter and the slicer find an access address up to this many samples after its end in the raw samples.
+const MAX_SYNC_DELAY: u64 = 4;
+/// The access address is correlated in blocks of 2 symbols, joined 4 at a time.
+const SYNC_SHORT_BLOCKS: usize = 16;
+const SYNC_LONG: usize = 4;
 
 const GAUSSIAN_BT: f64 = 0.5;
 const DEVIATION_1M_HZ: f64 = 250e3;
@@ -127,6 +144,8 @@ pub struct Packet {
     pub air: Vec<u8>,
     pub rssi_dbfs: f32,
     pub fo_khz: f32,
+    /// False when the CRC failed, or when the carrier ended before the length byte said so.
+    pub crc_ok: bool,
 }
 
 pub fn rf_to_channel(rf: u8) -> u8 {
@@ -180,6 +199,11 @@ impl Whitener {
     }
 }
 
+fn crc_ok(air: &[u8], expected_len: usize, spec: &LinkSpec) -> bool {
+    let crc_at = expected_len - spec.crc_len();
+    air.len() == expected_len && crc(&air[AA_LEN..crc_at], spec) == le_value(&air[crc_at..])
+}
+
 fn u24_le(b: &[u8]) -> u32 {
     u32::from(b[0]) | u32::from(b[1]) << 8 | u32::from(b[2]) << 16
 }
@@ -213,6 +237,8 @@ struct Burst {
     rssi_dbfs: f32,
     syncs: Vec<Sync>,
     soft: [Vec<i8>; 2],
+    /// Samples in `soft` up to the last one with a carrier.
+    on_air: usize,
 }
 
 impl Burst {
@@ -234,7 +260,8 @@ impl Burst {
         air.extend_from_slice(&sync.aa.to_le_bytes());
         let mut expected_len = usize::MAX;
         let (mut raw, mut bit) = (0u8, 0);
-        for &v in self.soft[usize::from(sync.phy)].iter().skip(sync.at + sps - 1).step_by(sps) {
+        let mut on_air_len = 0;
+        for (i, &v) in self.soft[usize::from(sync.phy)].iter().enumerate().skip(sync.at + sps - 1).step_by(sps) {
             raw |= u8::from(f32::from(v) / SOFT_SCALE > sync.thresh) << bit;
             bit += 1;
             if bit < 8 {
@@ -242,31 +269,61 @@ impl Burst {
             }
             air.push(whitener.byte(raw));
             (raw, bit) = (0, 0);
+            if i < self.on_air {
+                on_air_len = air.len();
+            }
             if air.len() == AA_LEN + HEADER_LEN {
                 expected_len = AA_LEN + HEADER_LEN + usize::from(air[AA_LEN + 1]) + spec.crc_len();
             }
             if air.len() == expected_len {
-                let crc_at = expected_len - spec.crc_len();
-                let ok = crc(&air[AA_LEN..crc_at], spec) == le_value(&air[crc_at..]);
-                return ok.then_some(Packet {
-                    pos: sync.pos,
-                    rf: self.rf,
-                    aa: sync.aa,
-                    phy: sync.phy,
-                    air,
-                    rssi_dbfs: self.rssi_dbfs,
-                    fo_khz: sync.fo_khz,
-                });
+                break;
             }
         }
-        None
+        if air.len() != expected_len {
+            air.truncate(on_air_len);
+        }
+        (air.len() >= AA_LEN + HEADER_LEN).then(|| Packet {
+            pos: sync.pos,
+            rf: self.rf,
+            aa: sync.aa,
+            phy: sync.phy,
+            crc_ok: crc_ok(&air, expected_len, spec),
+            air,
+            rssi_dbfs: self.rssi_dbfs,
+            fo_khz: sync.fo_khz,
+        })
     }
 }
 
 /// The watched links as one push started, read without the lock; new connections still go to the shared watch.
 struct Links<'a> {
     known: &'a HashMap<u32, LinkSpec>,
+    /// Which values the three parts of the known access addresses take. With up to 2 wrong bits, one part is still right.
+    parts: [[bool; 1 << AA_PART_BITS]; AA_PARTS],
     watch: &'a Watch,
+}
+
+fn aa_parts(aa: u32) -> [usize; AA_PARTS] {
+    std::array::from_fn(|i| (aa >> (i as u32 * AA_PART_BITS)) as usize & ((1 << AA_PART_BITS) - 1))
+}
+
+impl<'a> Links<'a> {
+    fn new(known: &'a HashMap<u32, LinkSpec>, watch: &'a Watch) -> Self {
+        let mut parts = [[false; 1 << AA_PART_BITS]; AA_PARTS];
+        for aa in known.keys() {
+            parts.iter_mut().zip(aa_parts(*aa)).for_each(|(seen, part)| seen[part] = true);
+        }
+        Links { known, parts, watch }
+    }
+
+    /// The known link closest to these access address bits.
+    fn near(&self, bits: u32) -> Option<(u32, LinkSpec)> {
+        if !self.parts.iter().zip(aa_parts(bits)).any(|(seen, part)| seen[part]) {
+            return None;
+        }
+        let (aa, spec) = self.known.iter().min_by_key(|(aa, _)| (*aa ^ bits).count_ones())?;
+        ((aa ^ bits).count_ones() <= MAX_AA_ERRORS).then_some((*aa, *spec))
+    }
 }
 
 struct Recorder {
@@ -413,16 +470,75 @@ fn phase_step(a: Complex32, b: Complex32) -> f32 {
     (a.re * b.im - a.im * b.re) / ((a.norm_sqr() + b.norm_sqr()) * 0.5 + 1e-9)
 }
 
+/// Phase steps between samples, in radians, that one bit adds to its own symbol and to the symbols before and after.
+fn pulse_steps(sps: usize) -> Vec<f64> {
+    const FINE: usize = 32;
+    let sigma = 2f64.ln().sqrt() / (2.0 * PI * GAUSSIAN_BT);
+    let gauss: Vec<f64> = (-2 * FINE as i64..=2 * FINE as i64).map(|i| (-(i as f64 / FINE as f64 / sigma).powi(2) / 2.0).exp()).collect();
+    let sum: f64 = gauss.iter().sum();
+    let per_step = FINE / sps;
+    let freq = |i: usize| {
+        let inside = |j: usize| (i as i64 - (j as i64 - 2 * FINE as i64) - FINE as i64) as f64 + 0.5;
+        gauss.iter().enumerate().filter(|(j, _)| (0.0..FINE as f64).contains(&inside(*j))).map(|(_, g)| g).sum::<f64>() / sum
+    };
+    // A bit turns the phase by a quarter turn over its whole pulse.
+    (0..3 * sps).map(|k| (0..per_step).map(|m| freq(k * per_step + m)).sum::<f64>() / FINE as f64 * PI / 2.0).collect()
+}
+
+/// The phase after each sample of `count` symbols, starting at 0 before the first. `bit(k)` is +1 or -1, or 0 outside a packet.
+fn phases(pulse: &[f64], sps: usize, count: usize, bit: impl Fn(i64) -> f64) -> Vec<f64> {
+    let mut phase = 0.0;
+    let mut out = vec![0.0];
+    for i in 0..count * sps {
+        let (k, step) = ((i / sps) as i64, i % sps);
+        phase += bit(k - 1) * pulse[2 * sps + step] + bit(k) * pulse[sps + step] + bit(k + 1) * pulse[step];
+        out.push(phase);
+    }
+    out
+}
+
+/// What 3 symbols look like for every combination of their bits and the bit on either side, per PHY.
+struct Shapes {
+    pulse: [Vec<f64>; 2],
+    detect: [Vec<Vec<f64>>; 2],
+}
+
+impl Shapes {
+    fn new() -> Self {
+        let pulse = [PHY_1M, PHY_2M].map(|phy| pulse_steps(samples_per_symbol(phy) as usize));
+        let detect = [PHY_1M, PHY_2M].map(|phy| {
+            let sps = samples_per_symbol(phy) as usize;
+            let sign = |pattern: usize, k: i64| if pattern >> (k + 1) & 1 != 0 { 1.0 } else { -1.0 };
+            (0..DETECT_PATTERNS).map(|p| phases(&pulse[usize::from(phy)], sps, DETECT_SYMBOLS, |k| sign(p, k))).collect()
+        });
+        Shapes { pulse, detect }
+    }
+
+    /// The shapes for one packet, turned by its carrier offset in radians per sample.
+    fn turned(&self, phy: u8, offset: f64) -> Box<[[Complex32; DETECT_MAX_POINTS]; DETECT_PATTERNS]> {
+        let mut out = Box::new([[Complex32::default(); DETECT_MAX_POINTS]; DETECT_PATTERNS]);
+        for (shape, phases) in out.iter_mut().zip(&self.detect[usize::from(phy)]) {
+            for (i, (c, phase)) in shape.iter_mut().zip(phases).enumerate() {
+                *c = Complex32::from_polar(1.0, -(phase + offset * i as f64) as f32);
+            }
+        }
+        out
+    }
+}
+
 struct Slicer {
     rising_steps: u64,
     last: f32,
     window: [f32; SYNC_SYMBOLS],
     head: usize,
+    sum: f32,
+    /// Access address bits, sliced at the mean of the window, the oldest first
+    bits: u32,
 }
 
 impl Default for Slicer {
     fn default() -> Self {
-        Slicer { rising_steps: 0, last: 0.0, window: [0.0; SYNC_SYMBOLS], head: 0 }
+        Slicer { rising_steps: 0, last: 0.0, window: [0.0; SYNC_SYMBOLS], head: 0, sum: 0.0, bits: 0 }
     }
 }
 
@@ -430,6 +546,8 @@ impl Slicer {
     fn push(&mut self, v: f32) {
         self.rising_steps = (self.rising_steps >> 1) | (u64::from(v > self.last) << 63);
         self.last = v;
+        self.sum += v - self.window[self.head];
+        self.bits = self.bits >> 1 | u32::from(v * SYNC_SYMBOLS as f32 > self.sum) << 31;
         self.window[self.head] = v;
         self.head = (self.head + 1) % SYNC_SYMBOLS;
     }
@@ -445,8 +563,11 @@ impl Slicer {
 
 struct Rx {
     phy: u8,
-    phase: usize,
-    thresh: f32,
+    /// Sample at which the next bit starts
+    bit_start: u64,
+    shapes: Box<[[Complex32; DETECT_MAX_POINTS]; DETECT_PATTERNS]>,
+    /// The preamble and the access address had no wrong bit.
+    exact: bool,
     spec: LinkSpec,
     aa: u32,
     whitener: Whitener,
@@ -454,13 +575,16 @@ struct Rx {
     byte: u8,
     bytes: Vec<u8>,
     expected_len: usize,
+    /// Whole bytes received up to the last sample with a carrier.
+    on_air_len: usize,
     pos: u64,
     power_sum: f32,
     fo_khz: f32,
 }
 
 struct Candidate {
-    eye: f32,
+    /// 0 to 1: how well the raw samples match the access address
+    fit: f32,
     rx: Rx,
 }
 
@@ -482,10 +606,12 @@ struct Channel {
     candidate: Option<Candidate>,
     candidate_wait: u8,
     recorder: Option<Box<Recorder>>,
+    iq: [Complex32; IQ_HISTORY],
+    shapes: Arc<Shapes>,
 }
 
 impl Channel {
-    fn new(rf: u8, bin: usize) -> Self {
+    fn new(rf: u8, bin: usize, shapes: Arc<Shapes>) -> Self {
         Channel {
             rf,
             bin,
@@ -504,6 +630,8 @@ impl Channel {
             candidate: None,
             candidate_wait: 0,
             recorder: None,
+            iq: [Complex32::default(); IQ_HISTORY],
+            shapes,
         }
     }
 
@@ -559,14 +687,17 @@ impl Channel {
         out: &mut Vec<Packet>,
         bursts: &mut Vec<Burst>,
     ) {
+        self.iq[self.samples as usize % IQ_HISTORY] = y;
         let active = self.hold > 0;
         if !active {
             if let Some(r) = self.recorder.take() {
                 store(*r, links, out, bursts);
             }
-            // The carrier is gone, but the length byte asked for more: a false start, such as a packet from the other board's half
-            // folded into this channel. A real packet keeps its constant envelope to the last bit. Free the channel for the next one.
-            self.rx = None;
+            // The carrier is gone, but the length byte asked for more: a cut packet, or a wrong length byte.
+            if let Some(mut rx) = self.rx.take() {
+                rx.bytes.truncate(rx.on_air_len);
+                self.finish(rx, links, out);
+            }
             if self.candidate.is_none() {
                 return;
             }
@@ -576,7 +707,7 @@ impl Channel {
         *lowpassed_steps = [phase_step(prev_lowpassed, lowpassed), lowpassed_steps[0], lowpassed_steps[1], lowpassed_steps[2]];
 
         if self.rx.is_some() {
-            self.receive(power, links, out);
+            self.receive(power, on_air, links, out);
             return;
         }
         self.record(power, on_air, links, out, bursts);
@@ -599,14 +730,26 @@ impl Channel {
         self.steps[usize::from(phy)][..samples_per_symbol(phy) as usize].iter().sum()
     }
 
-    fn receive(&mut self, power: f32, links: &Links, out: &mut Vec<Packet>) {
+    fn receive(&mut self, power: f32, on_air: bool, links: &Links, out: &mut Vec<Packet>) {
         let Some(rx) = &mut self.rx else { return };
         let sps = samples_per_symbol(rx.phy);
-        if self.samples % sps != rx.phase as u64 {
+        // Each bit is decided with the symbol after it.
+        if self.samples < rx.bit_start + 2 * sps {
             return;
         }
-        let v: f32 = self.steps[usize::from(rx.phy)][..sps as usize].iter().sum();
-        rx.byte |= u8::from(v > rx.thresh) << rx.bit_count;
+        let points = DETECT_SYMBOLS * sps as usize + 1;
+        let mut y = [Complex32::default(); DETECT_MAX_POINTS];
+        for (i, y) in y[..points].iter_mut().enumerate() {
+            *y = self.iq[((rx.bit_start - sps) as usize + i) % IQ_HISTORY];
+        }
+        let mut best = [0f32; 2];
+        for (pattern, shape) in rx.shapes.iter().enumerate() {
+            let sum: Complex32 = y[..points].iter().zip(shape).map(|(y, s)| y * s).sum();
+            let best = &mut best[pattern >> MIDDLE_BIT & 1];
+            *best = best.max(sum.norm_sqr());
+        }
+        rx.bit_start += sps;
+        rx.byte |= u8::from(best[1] > best[0]) << rx.bit_count;
         rx.power_sum += power;
         rx.bit_count += 1;
         if rx.bit_count < 8 {
@@ -616,6 +759,9 @@ impl Channel {
         rx.bytes.push(b);
         rx.bit_count = 0;
         rx.byte = 0;
+        if on_air {
+            rx.on_air_len = rx.bytes.len();
+        }
         if rx.bytes.len() == AA_LEN + HEADER_LEN {
             rx.expected_len = AA_LEN + HEADER_LEN + usize::from(b) + rx.spec.crc_len();
         }
@@ -635,6 +781,7 @@ impl Channel {
         if on_air {
             r.power_sum += power;
             r.on_air_samples += 1;
+            r.burst.on_air = r.burst.soft[usize::from(PHY_1M)].len();
         }
         if r.burst.soft[usize::from(PHY_1M)].len() >= RAW_BURST_SAMPLES {
             if let Some(r) = self.recorder.take() {
@@ -650,6 +797,10 @@ impl Channel {
             let v = self.symbol_sum(phy);
             let s = if phy == PHY_1M { &mut self.slicers_1m[phase] } else { &mut self.slicers_2m[phase] };
             s.push(v);
+            if let Some((aa, spec)) = links.near(s.bits) {
+                self.sync(phy, aa, spec, false, t0);
+            }
+            let s = if phy == PHY_1M { &self.slicers_1m[phase] } else { &self.slicers_2m[phase] };
             if !s.preamble_steps_alternate() {
                 continue;
             }
@@ -660,8 +811,11 @@ impl Channel {
                 continue;
             }
             let aa = (bits >> PREAMBLE_BITS) as u32;
-            let spec = links.known.get(&aa).copied();
-            if spec.is_none() && self.recorder.as_ref().is_some_and(|r| r.burst.soft[usize::from(PHY_1M)].len() > SYNC_SEARCH_SAMPLES) {
+            if let Some(spec) = links.known.get(&aa) {
+                self.sync(phy, aa, *spec, true, t0);
+                continue;
+            }
+            if self.recorder.as_ref().is_some_and(|r| r.burst.soft[usize::from(PHY_1M)].len() > SYNC_SEARCH_SAMPLES) {
                 continue;
             }
             let (mut one, mut zero) = (0.0, 0.0);
@@ -679,51 +833,99 @@ impl Channel {
             let sync_air_bits = preamble_air_bits(phy) + AA_BITS as u64;
             let fo_khz = thresh / sps as f32 * BIN_FS as f32 / (2.0 * std::f32::consts::PI) / 1e3;
             let pos = t0.saturating_sub(sync_air_bits * symbol_samples(phy));
-            let Some(spec) = spec else {
-                let rf = self.rf;
-                let r = self.recorder.get_or_insert_with(|| {
-                    Box::new(Recorder {
-                        burst: Burst { pos, rf, rssi_dbfs: 0.0, syncs: vec![], soft: Default::default() },
-                        power_sum: 0.0,
-                        on_air_samples: 0,
-                    })
-                });
-                r.burst.syncs.push(Sync { aa, phy, at: r.burst.soft[usize::from(phy)].len(), thresh, eye, pos, fo_khz });
-                continue;
-            };
-            if self.candidate.as_ref().is_some_and(|c| c.eye >= eye) {
-                continue;
-            }
-            if self.candidate.is_none() {
-                self.candidate_wait = sps as u8 - 1;
-            }
-            let mut bytes = Vec::with_capacity(MAX_AIR_LEN);
-            bytes.extend_from_slice(&aa.to_le_bytes());
-            let rx = Rx {
-                phy,
-                phase,
-                thresh,
-                spec,
-                aa,
-                whitener: spec.whitener(rf_to_channel(self.rf)),
-                bit_count: 0,
-                byte: 0,
-                bytes,
-                expected_len: usize::MAX,
-                pos,
-                power_sum: 0.0,
-                fo_khz,
-            };
-            self.candidate = Some(Candidate { eye, rx });
+            let rf = self.rf;
+            let r = self.recorder.get_or_insert_with(|| {
+                Box::new(Recorder {
+                    burst: Burst { pos, rf, rssi_dbfs: 0.0, syncs: vec![], soft: Default::default(), on_air: 0 },
+                    power_sum: 0.0,
+                    on_air_samples: 0,
+                })
+            });
+            r.burst.syncs.push(Sync { aa, phy, at: r.burst.soft[usize::from(phy)].len(), thresh, eye, pos, fo_khz });
         }
     }
 
-    fn finish(&self, rx: Rx, links: &Links, out: &mut Vec<Packet>) {
-        let crc_at = rx.bytes.len() - rx.spec.crc_len();
-        if crc(&rx.bytes[AA_LEN..crc_at], &rx.spec) != le_value(&rx.bytes[crc_at..]) {
+    /// The access address of a known link seems to end here. Finds its exact timing and carrier offset in the raw samples, and
+    /// makes it the candidate if it fits better than the present one.
+    fn sync(&mut self, phy: u8, aa: u32, spec: LinkSpec, exact: bool, t0: u64) {
+        let sps = samples_per_symbol(phy) as usize;
+        let sign = |k: i64| {
+            if (0..AA_BITS as i64).contains(&k) {
+                if aa >> k & 1 != 0 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            } else {
+                0.0
+            }
+        };
+        let reference: Vec<Complex32> = phases(&self.shapes.pulse[usize::from(phy)], sps, AA_BITS, sign)
+            .iter()
+            .map(|p| Complex32::from_polar(1.0, -*p as f32))
+            .collect();
+        let block = AA_BITS * sps / SYNC_SHORT_BLOCKS;
+        let mut best: Option<(f32, u64, f64)> = None;
+        for delay in 0..=MAX_SYNC_DELAY {
+            let Some(end) = self.samples.checked_sub(delay) else { break };
+            let Some(start) = end.checked_sub((AA_BITS * sps) as u64) else { break };
+            let at = |i: usize| self.iq[(start as usize + i) % IQ_HISTORY];
+            // First estimate from short blocks, which are clear up to 250 kHz at 1M; then a finer one from long blocks.
+            let short: [Complex32; SYNC_SHORT_BLOCKS] =
+                std::array::from_fn(|b| (b * block..(b + 1) * block).map(|i| at(i) * reference[i]).sum());
+            let coarse = short.windows(2).map(|w| w[1] * w[0].conj()).sum::<Complex32>().arg();
+            let long: [Complex32; SYNC_SHORT_BLOCKS / SYNC_LONG] = std::array::from_fn(|b| {
+                (0..SYNC_LONG).map(|k| b * SYNC_LONG + k).map(|k| short[k] * Complex32::from_polar(1.0, -coarse * k as f32)).sum()
+            });
+            let fine = long.windows(2).map(|w| w[1] * w[0].conj()).sum::<Complex32>().arg() / SYNC_LONG as f32;
+            let offset = f64::from(coarse + fine) / block as f64;
+            let energy: f32 = (0..AA_BITS * sps).map(|i| at(i).norm_sqr()).sum();
+            let fit = long.iter().map(|s| s.norm_sqr()).sum::<f32>() / (energy * (block * SYNC_LONG) as f32 + 1e-9);
+            if best.is_none_or(|b| fit > b.0) {
+                best = Some((fit, end, offset));
+            }
+        }
+        let Some((fit, end, offset)) = best else { return };
+        if let Some(c) = self.candidate.as_mut().filter(|c| c.fit >= fit) {
+            c.rx.exact |= exact && c.rx.aa == aa;
             return;
         }
-        if rx.aa == ADV_AA {
+        let exact = exact || self.candidate.as_ref().is_some_and(|c| c.rx.exact && c.rx.aa == aa);
+        if self.candidate.is_none() {
+            self.candidate_wait = sps as u8 - 1;
+        }
+        let sync_air_bits = preamble_air_bits(phy) + AA_BITS as u64;
+        let mut bytes = Vec::with_capacity(MAX_AIR_LEN);
+        bytes.extend_from_slice(&aa.to_le_bytes());
+        let rx = Rx {
+            phy,
+            bit_start: end,
+            shapes: self.shapes.turned(phy, offset),
+            exact,
+            spec,
+            aa,
+            whitener: spec.whitener(rf_to_channel(self.rf)),
+            bit_count: 0,
+            byte: 0,
+            bytes,
+            expected_len: usize::MAX,
+            on_air_len: 0,
+            pos: t0.saturating_sub(sync_air_bits * symbol_samples(phy) + (self.samples - end) * DECIMATION as u64),
+            power_sum: 0.0,
+            fo_khz: (offset * BIN_FS / (2.0 * PI) / 1e3) as f32,
+        };
+        self.candidate = Some(Candidate { fit, rx });
+    }
+
+    fn finish(&self, rx: Rx, links: &Links, out: &mut Vec<Packet>) {
+        if rx.bytes.len() < AA_LEN + HEADER_LEN {
+            return;
+        }
+        let crc_ok = crc_ok(&rx.bytes, rx.expected_len, &rx.spec);
+        if !crc_ok && !rx.exact {
+            return;
+        }
+        if crc_ok && rx.aa == ADV_AA {
             follow_new_connection(&rx.bytes, links.watch);
         }
         let sliced_bits = (rx.bytes.len() - AA_LEN) as f32 * 8.0;
@@ -735,6 +937,7 @@ impl Channel {
             air: rx.bytes,
             rssi_dbfs: rssi_dbfs(rx.power_sum, sliced_bits),
             fo_khz: rx.fo_khz,
+            crc_ok,
         });
     }
 }
@@ -775,13 +978,14 @@ pub struct Receiver {
 impl Receiver {
     pub fn new(center_mhz: i32, watch: Watch) -> Self {
         let bins = BINS as i32;
+        let shapes = Arc::new(Shapes::new());
         let mut channels: Vec<Channel> = (0..bins)
             .filter_map(|k| {
                 let offset_mhz = if k < bins / 2 { k } else { k - bins };
                 let mhz = center_mhz + offset_mhz;
                 let is_ble_channel = (FIRST_RF_MHZ..=LAST_RF_MHZ).contains(&mhz) && (mhz - FIRST_RF_MHZ) % RF_SPACING_MHZ == 0;
                 (offset_mhz.abs() <= MAX_BIN_OFFSET_MHZ && is_ble_channel)
-                    .then(|| Channel::new(((mhz - FIRST_RF_MHZ) / RF_SPACING_MHZ) as u8, k as usize))
+                    .then(|| Channel::new(((mhz - FIRST_RF_MHZ) / RF_SPACING_MHZ) as u8, k as usize, shapes.clone()))
             })
             .collect();
         // Wi-Fi keeps neighbouring bins busy: deal channels out so each thread's chunk spans the band.
@@ -813,7 +1017,7 @@ impl Receiver {
         }
         let (ends, frames) = self.channelizer.push(iq);
         let known = self.watch.read().unwrap_or_else(PoisonError::into_inner).clone();
-        let links = Links { known: &known, watch: &self.watch };
+        let links = Links::new(&known, &self.watch);
         let run = |channels: &mut [Channel]| {
             let (mut out, mut bursts) = (vec![], vec![]);
             for (bins, &t0) in frames.as_chunks::<BINS>().0.iter().zip(&ends) {
@@ -993,11 +1197,54 @@ mod tests {
         let mut rx = Receiver::new(LOW_BOARD_CENTER_MHZ, new_watch());
         let mut out = vec![];
         push_in_datagrams(&mut rx, &iq, &mut out);
+        // Without noise, the receiver also hears faint copies on other channels. Their CRC fails, and the capture drops them.
+        out.retain(|p| p.crc_ok);
         assert_eq!(out.len(), n);
         for (i, p) in out.iter().enumerate() {
             assert_eq!((p.rf, p.phy), ((i % 20) as u8, (i / 20 % 2) as u8));
             assert!((p.fo_khz as f64 - offs[i / 20 % 6] / 1e3).abs() < 40.0, "fo {} on packet {i}", p.fo_khz);
         }
+    }
+
+    #[test]
+    fn decodes_weak_packets_with_a_carrier_offset() {
+        let (n, spacing, settled) = (60, 15_000, 200_000);
+        for phy in [PHY_1M, PHY_2M] {
+            let mut x = vec![0.0; 2 * (settled + n * spacing + 20_000)];
+            for i in 0..n {
+                let (rf, off) = ((i % 20) as u8, [-120e3, 0.0, 120e3][i % 3]);
+                let carrier_hz = (2402.0 + 2.0 * rf as f64 - LOW_BOARD_CENTER_MHZ as f64) * 1e6 + off;
+                synth(
+                    rf,
+                    ADV_AA,
+                    &adv_ind_with_name("weak"),
+                    ADV_CRC_INIT,
+                    phy,
+                    carrier_hz,
+                    [22.0, 26.0][usize::from(phy)],
+                    settled + i * spacing,
+                    &mut x,
+                );
+            }
+            let mut out = vec![];
+            push_in_datagrams(&mut Receiver::new(LOW_BOARD_CENTER_MHZ, new_watch()), &quantise(&x, 40.0), &mut out);
+            let good = out.iter().filter(|p| p.crc_ok).count();
+            assert!(good >= n * 9 / 10, "PHY {phy}: {good} of {n}");
+        }
+    }
+
+    #[test]
+    fn finds_the_closest_known_link() {
+        let watch = new_watch();
+        let known: HashMap<u32, LinkSpec> = [0x5065_1234u32, 0x5065_1237, 0xa1b2_c3d4].map(|aa| (aa, LinkSpec::ble(aa))).into();
+        let links = Links::new(&known, &watch);
+        let near = |bits| links.near(bits).map(|l| l.0);
+        assert_eq!(near(0x5065_1237), Some(0x5065_1237));
+        assert_eq!(near(0x5065_1234 ^ 0x8000_0000), Some(0x5065_1234));
+        for (a, b) in (0..32).flat_map(|a| (0..32).map(move |b| (a, b))) {
+            assert_eq!(near(0xa1b2_c3d4 ^ 1 << a ^ 1 << b), Some(0xa1b2_c3d4));
+        }
+        assert_eq!(near(0xa1b2_c3d4 ^ 0x0010_0401), None);
     }
 
     #[test]
@@ -1048,11 +1295,45 @@ mod tests {
     }
 
     #[test]
-    fn rejects_wrong_whitening() {
+    fn wrong_whitening_fails_the_crc() {
         let spec = LinkSpec { crc_init: 0xbeef, crc_poly: 0x1021, crc_bits: 16, whiten_seed: Some(0x2a) };
         for wrong in [Some(0x2b), None] {
             let out = decoded_on_link(spec, LinkSpec { whiten_seed: wrong, ..spec }, 7, &[0x02, 5, 9, 8, 7, 6, 5]);
-            assert!(out.is_empty(), "{wrong:?}: {out:?}");
+            assert!(out.iter().all(|p| !p.crc_ok), "{wrong:?}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn keeps_packets_with_a_bad_crc_and_cut_packets() {
+        let spec = LinkSpec::ble(0x00ab_cdef);
+        let pdu = [0x02, 5, 9, 8, 7, 6, 5];
+        // The length byte asks for 20 bytes, but the carrier ends after 5 and the CRC.
+        let cut = [0x02, 20, 9, 8, 7, 6, 5];
+        for watched_late in [false, true] {
+            for (sent, tx_spec, crc_ok) in [(pdu, spec, true), (pdu, LinkSpec::ble(1), false), (cut, spec, false)] {
+                let link_aa = 0x6b7d_9171;
+                let mut x = vec![0.0; 2 * 60_000];
+                synth_link(7, link_aa, &sent, &tx_spec, PHY_1M, -5e6 + 30e3, 40.0, 5_000, &mut x);
+                let watch = new_watch();
+                let mut rx = Receiver::new(LOW_BOARD_CENTER_MHZ, watch.clone());
+                let mut out = vec![];
+                if !watched_late {
+                    watch.write().unwrap().insert(link_aa, spec);
+                }
+                let iq = quantise(&x, 4.0);
+                push_in_datagrams(&mut rx, &iq, &mut out);
+                if watched_late {
+                    assert!(out.is_empty());
+                    watch.write().unwrap().insert(link_aa, spec);
+                    rx.push(iq.len() as u64 / 2, &[0; 2 * DATAGRAM_SAMPLES], &mut out);
+                }
+                assert_eq!(out.len(), 1, "{out:?}");
+                assert_eq!(out[0].crc_ok, crc_ok);
+                assert_eq!(&out[0].air[AA_LEN..AA_LEN + sent.len()], &sent[..]);
+                // The carrier detector may let one byte of noise through.
+                let extra = out[0].air.len() - (AA_LEN + sent.len() + spec.crc_len());
+                assert!(extra <= usize::from(sent == cut), "{extra} bytes too many");
+            }
         }
     }
 
@@ -1141,7 +1422,10 @@ mod tests {
         let horizon = added_now - window as u64;
         let expected: Vec<_> = reference.iter().copied().filter(|p| p.1 >= horizon).collect();
         assert!(expected.len() < reference.len() && expected.iter().filter(|p| p.1 < add_at as u64).count() > 1, "{expected:?}");
-        assert_eq!(link_packets(&out), expected);
+        // The catch-up times a packet by its sliced symbols, up to one channel sample beside the exact time.
+        let caught = link_packets(&out);
+        assert_eq!(caught.iter().map(|p| p.0).collect::<Vec<_>>(), expected.iter().map(|p| p.0).collect::<Vec<_>>());
+        assert!(caught.iter().zip(&expected).all(|(a, b)| a.1.abs_diff(b.1) <= DECIMATION as u64), "{caught:?} {expected:?}");
         assert_eq!(out.iter().filter(|p| p.aa == ADV_AA).count(), count);
         assert!(rx.bursts.ring.iter().all(|b| b.watched(&watch.read().unwrap()).is_none()));
     }
