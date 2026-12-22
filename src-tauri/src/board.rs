@@ -135,7 +135,8 @@ fn start_board(addr: &str, sock: &UdpSocket) -> Result<(), String> {
     let mut buf = [0u8; 2048];
     let deadline = Instant::now() + FIRST_SAMPLES_TIMEOUT;
     while Instant::now() < deadline {
-        if sock.peek(&mut buf).is_ok_and(|n| parse_header(&buf[..n]).is_some()) {
+        // Not peek: on Windows the answer to a knock would stay in front of the samples. One lost datagram of the stream does not matter.
+        if sock.recv(&mut buf).is_ok_and(|n| parse_header(&buf[..n]).is_some()) {
             return Ok(());
         }
     }
@@ -636,7 +637,11 @@ mod tests {
                     d[..4].copy_from_slice(DATAGRAM_MAGIC);
                     d[12..16].copy_from_slice(&SAMPLE_RATE.to_le_bytes());
                     let to = ("127.0.0.1", body["port"].as_u64().unwrap() as u16);
-                    UdpSocket::bind("127.0.0.1:0").unwrap().send_to(&d, to).unwrap();
+                    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+                    // The first one is taken as the answer to "start".
+                    for _ in 0..2 {
+                        sender.send_to(&d, to).unwrap();
+                    }
                 }
                 unanswered.push(c);
             }
