@@ -58,7 +58,7 @@
 3. GitHub Actions tests, builds and signs everything and creates a draft release ([release.yml](../.github/workflows/release.yml)). To only build, start the workflow by hand on the Actions page.
 4. Check the draft on the Releases page and click **Publish release**. Installed apps then offer the update.
 
-An installed app finds an update through `latest.json` in the newest release, and installs it only if it is signed with the project's key. The public key is in `src-tauri/tauri.conf.json`. The private key is the Actions secret `TAURI_SIGNING_PRIVATE_KEY`. GitHub never shows a secret again, so keep a copy somewhere safe: without the key, installed apps can no longer update themselves.
+An installed app finds an update through `latest.json` in the newest release, and installs it only if it is signed by this project. The macOS app is also notarized by Apple.
 
 Firmware for the boards has its own versions and needs no release: see [firmware](../firmware/README.md).
 

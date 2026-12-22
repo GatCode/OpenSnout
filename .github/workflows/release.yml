@@ -46,10 +46,29 @@ jobs:
       - run: npm ci
       - run: cargo test --release --locked
         working-directory: src-tauri
-      - run: npm run release -- --bundles ${{ matrix.bundles }}
+      - if: runner.os != 'macOS'
+        run: npm run release -- --bundles ${{ matrix.bundles }}
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+      - name: Build, sign and notarize for macOS
+        if: runner.os == 'macOS'
+        run: |
+          printf '%s' "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/apple-api-key.p8"
+          export APPLE_API_KEY_PATH="$RUNNER_TEMP/apple-api-key.p8"
+          npm run release -- --bundles ${{ matrix.bundles }}
+          # Tauri only warns when it cannot notarize.
+          xcrun stapler validate src-tauri/target/release/bundle/macos/OpenSnout.app
+          spctl --assess --type execute --verbose src-tauri/target/release/bundle/macos/OpenSnout.app
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+          APPLE_SIGNING_IDENTITY: Developer ID Application
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.os }}
