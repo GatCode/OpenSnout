@@ -11,6 +11,14 @@
 </p>
 
 <p align="center">
+  <br>
+  <a href="https://discord.gg/GP2zGASQud"><img alt="Join the OpenSnout Discord" src="https://img.shields.io/badge/Join%20us%20on%20Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white" height="36"></a>
+  <br><br>
+  <b>Questions, ideas or a trace that looks wrong? We talk on Discord.</b>
+  <br><br>
+</p>
+
+<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
     <img src="docs/screenshot.png" alt="OpenSnout with its own live capture of an LE Audio broadcast">
@@ -166,6 +174,10 @@ By default, the server's tools open and save files only in your home folder. Ext
 - Bluetooth Classic: first Basic Rate (packet types, channels and timing), then EDR, and audio if you have the link key
 - Open Frontline `.cfa` traces
 - Bluetooth Channel Sounding: decode the setup and show the timing, without distance measurement
+
+## Community
+
+Discussion about OpenSnout happens on the [OpenSnout Discord server](https://discord.gg/GP2zGASQud). Come by to ask for help, show your setup or suggest a feature. Please report bugs as a [GitHub issue](https://github.com/GatCode/OpenSnout/issues).
 
 ## Documentation
 
