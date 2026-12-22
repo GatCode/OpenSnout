@@ -71,11 +71,11 @@ Write one in the app's **Extensions** window. Your code can stay private. Start 
 | --- | --- |
 | macOS on Apple silicon | Tested on a MacBook Pro with M3 Pro |
 | Linux (x86-64) | |
-| Windows (x86-64) | |
+| Windows (x86-64) | Tested on a ThinkPad P16 |
 | ESP32-S31 Function-CoreBoard with [esp-sdr](https://github.com/ESPARGOS/esp-sdr) firmware | Live capture. One board per half of the band, gigabit Ethernet. |
 | TP-Link UE306 USB Ethernet adapter ×2, RSHTECH RSH-ST07C USB hub | What we use to connect the boards. Optional: you can also connect the two boards straight to your computer. A 3D-printed [housing](hardware/housing/README.md) holds it all. |
 
-> **Beta:** the hardware setup is at a very early stage. We tested live capture with two ESP32-S31 boards on a MacBook Pro with M3 Pro. OpenSnout does not support Bluetooth Classic, LE Coded in live capture or LE High Data Throughput yet.
+> **Beta:** the hardware setup is at a very early stage. We tested live capture with two ESP32-S31 boards on a MacBook Pro with M3 Pro and a ThinkPad P16 with Windows. OpenSnout does not support Bluetooth Classic, Coded PHY in live capture or High Data Throughput (HDT) yet: see the [roadmap](#roadmap).
 
 ## How it compares to a professional sniffer
 
@@ -146,6 +146,24 @@ claude mcp add opensnout -e OPENSNOUT_CAPTURE=1 -- node /path/to/OpenSnout/mcp/o
 ```
 
 By default, the server's tools open and save files only in your home folder. Extensions you load run with your user's rights. [docs/mcp.md](docs/mcp.md) lists the tools and safety settings.
+
+## Roadmap
+
+**Next**
+
+- Show packets with CRC errors in live capture, marked as errors
+- Follow connections that were already running when the capture started
+- Bluetooth Coded PHY (long range) in live capture
+- Open Nordic nRF Sniffer captures (link type 272) and HCI logs
+- Test live capture on Linux with real boards
+
+**Later**
+
+- Bluetooth High Data Throughput (HDT)
+- Proprietary vendor PHYs, such as Nordic's 4 Mbit/s PHY
+- Bluetooth Classic: first Basic Rate (packet types, channels and timing), then EDR, and audio if you have the link key
+- Open Frontline `.cfa` traces
+- Bluetooth Channel Sounding: decode the setup and show the timing, without distance measurement
 
 ## Documentation
 

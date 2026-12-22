@@ -65,7 +65,7 @@ The receiver (`src-tauri/src/sniff.rs`) splits each 40 MHz stream into 1 MHz bin
 
 Limits:
 - LE Coded PHY is not decoded.
-- A connection that was already running when the capture started stays unseen, because its access address never appears on air.
+- A connection that was already running when the capture started stays unseen. OpenSnout learns the access address and the CRC start value from the CONNECT_IND, and does not work them out from later packets yet.
 - The two boards share no clock. OpenSnout aligns them in software, to within a few microseconds.
 - The firmware is marked experimental upstream, and its control interface has no authentication. Use it only on a network you trust.
 
