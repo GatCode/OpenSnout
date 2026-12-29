@@ -1,7 +1,9 @@
-use rustfft::{num_complex::Complex32, Fft, FftPlanner};
+use rustfft::num_complex::Complex32;
 use std::collections::{HashMap, VecDeque};
 use std::f64::consts::PI;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::ops::Range;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
+use std::thread::JoinHandle;
 
 pub const FS: f64 = 40e6;
 pub const ADV_AA: u32 = 0x8e89_bed6;
@@ -15,8 +17,14 @@ const TAPS_PER_BRANCH: usize = 4;
 const PROTOTYPE_TAPS: usize = BINS * TAPS_PER_BRANCH;
 const CUTOFF_HZ: f64 = 1.5e6;
 const BIN_FS: f64 = FS / DECIMATION as f64;
-// One thread cannot keep up with 40 MSa/s once Wi-Fi keeps bins busy, so a large push is split across threads.
-const THREADS: usize = 4;
+/// Only every other bin is a BLE channel, so the FFT computes this many.
+const HALF: usize = BINS / 2;
+/// Frames the FFT handles at once, so that the compiler can use vector instructions.
+const LANES: usize = 8;
+/// Frames per chunk. A chunk stays in the CPU's cache from the filter to the detector.
+const CHUNK_FRAMES: usize = 256;
+// Wi-Fi can keep most channels busy, so a large push is split across threads. Two boards then need four.
+const THREADS: usize = 2;
 const PARALLEL_MIN_FRAMES: usize = 1024;
 
 const FIRST_RF_MHZ: i32 = 2402;
@@ -27,18 +35,16 @@ const MAX_BIN_OFFSET_MHZ: i32 = 19;
 const TRIGGER_OVER_NOISE: f32 = 3.0;
 const POWER_SMOOTHING: f32 = 0.25;
 const NOISE_SMOOTHING: f32 = 1.0 / 4096.0;
-const HOLD_SAMPLES_16_US: u16 = 64;
-const MAX_BUSY_SAMPLES_4_MS: u32 = 16_000;
+const HOLD_SAMPLES_16_US: i32 = 64;
+const MAX_BUSY_SAMPLES_4_MS: i32 = 16_000;
 
-const STEP_HISTORY: usize = 4;
 const SAMPLES_PER_SYMBOL_1M: u64 = 4;
 const SAMPLES_PER_SYMBOL_2M: u64 = 2;
 const PREAMBLE_BITS: usize = 8;
 const AA_BITS: usize = 32;
 const SYNC_SYMBOLS: usize = PREAMBLE_BITS + AA_BITS;
 const SKIPPED_PREAMBLE_SYMBOLS: usize = 2;
-const FIRST_CLEAN_PREAMBLE_STEP: u32 = u64::BITS - SYNC_SYMBOLS as u32 + SKIPPED_PREAMBLE_SYMBOLS as u32;
-const SIX_BITS: u8 = 0x3f;
+const CLEAN_PREAMBLE_SYMBOLS: usize = PREAMBLE_BITS - SKIPPED_PREAMBLE_SYMBOLS;
 
 const AA_LEN: usize = 4;
 const HEADER_LEN: usize = 2;
@@ -77,8 +83,8 @@ const CATCH_UP_MAX_BYTES: usize = 16 << 20;
 const MAX_AA_ERRORS: u32 = 2;
 const AA_PARTS: usize = MAX_AA_ERRORS as usize + 1;
 const AA_PART_BITS: u32 = 11;
-/// Samples kept per channel: preamble and access address at 4 samples per symbol, and some room.
-const IQ_HISTORY: usize = 256;
+/// Samples kept per channel: a chunk, and before it the preamble and access address at 4 samples per symbol, with some room.
+const IQ_HISTORY: usize = 2 * CHUNK_FRAMES;
 /// The detector compares 3 symbols at a time. A Gaussian pulse also reaches in from the symbol before and after: 5 bits.
 const DETECT_SYMBOLS: usize = 3;
 const DETECT_PATTERNS: usize = 1 << (DETECT_SYMBOLS + 2);
@@ -231,6 +237,7 @@ struct Sync {
     fo_khz: f32,
 }
 
+#[derive(Clone)]
 struct Burst {
     pos: u64,
     rf: u8,
@@ -296,19 +303,19 @@ impl Burst {
 }
 
 /// The watched links as one push started, read without the lock; new connections still go to the shared watch.
-struct Links<'a> {
-    known: &'a HashMap<u32, LinkSpec>,
+struct Links {
+    known: HashMap<u32, LinkSpec>,
     /// Which values the three parts of the known access addresses take. With up to 2 wrong bits, one part is still right.
     parts: [[bool; 1 << AA_PART_BITS]; AA_PARTS],
-    watch: &'a Watch,
+    watch: Watch,
 }
 
 fn aa_parts(aa: u32) -> [usize; AA_PARTS] {
     std::array::from_fn(|i| (aa >> (i as u32 * AA_PART_BITS)) as usize & ((1 << AA_PART_BITS) - 1))
 }
 
-impl<'a> Links<'a> {
-    fn new(known: &'a HashMap<u32, LinkSpec>, watch: &'a Watch) -> Self {
+impl Links {
+    fn new(known: HashMap<u32, LinkSpec>, watch: Watch) -> Self {
         let mut parts = [[false; 1 << AA_PART_BITS]; AA_PARTS];
         for aa in known.keys() {
             parts.iter_mut().zip(aa_parts(*aa)).for_each(|(seen, part)| seen[part] = true);
@@ -316,9 +323,18 @@ impl<'a> Links<'a> {
         Links { known, parts, watch }
     }
 
+    #[inline(always)]
+    fn may_be_near(&self, bits: u32) -> bool {
+        self.parts.iter().zip(aa_parts(bits)).fold(false, |any, (seen, part)| any | seen[part])
+    }
+
+    fn exact(&self, aa: u32) -> Option<LinkSpec> {
+        self.may_be_near(aa).then(|| self.known.get(&aa).copied()).flatten()
+    }
+
     /// The known link closest to these access address bits.
     fn near(&self, bits: u32) -> Option<(u32, LinkSpec)> {
-        if !self.parts.iter().zip(aa_parts(bits)).any(|(seen, part)| seen[part]) {
+        if !self.may_be_near(bits) {
             return None;
         }
         let (aa, spec) = self.known.iter().min_by_key(|(aa, _)| (*aa ^ bits).count_ones())?;
@@ -330,6 +346,21 @@ struct Recorder {
     burst: Burst,
     power_sum: f32,
     on_air_samples: u32,
+}
+
+impl Recorder {
+    fn new() -> Self {
+        let soft = std::array::from_fn(|_| Vec::with_capacity(RAW_BURST_SAMPLES));
+        Recorder { burst: Burst { pos: 0, rf: 0, rssi_dbfs: 0.0, syncs: vec![], soft, on_air: 0 }, power_sum: 0.0, on_air_samples: 0 }
+    }
+
+    /// Starts a new burst in the same memory.
+    fn start(&mut self, pos: u64, rf: u8) {
+        (self.power_sum, self.on_air_samples) = (0.0, 0);
+        (self.burst.pos, self.burst.rf, self.burst.on_air) = (pos, rf, 0);
+        self.burst.syncs.clear();
+        self.burst.soft.iter_mut().for_each(Vec::clear);
+    }
 }
 
 #[derive(Default)]
@@ -373,79 +404,735 @@ fn prototype_filter() -> Vec<f32> {
         .collect()
 }
 
-struct Channelizer {
-    taps_reversed: Vec<f32>,
-    tail_re: Vec<f32>,
-    tail_im: Vec<f32>,
-    next_sample: u64,
-    fft: Arc<dyn Fft<f32>>,
-    twiddles: Vec<Complex32>,
+/// Room per row of a chunk. With CHUNK_FRAMES alone, all rows would fall on the same few places in the CPU's L1 cache.
+const ROW: usize = CHUNK_FRAMES + 16;
+
+/// The channels' samples for up to CHUNK_FRAMES frames. Row k belongs to bin 2k + parity.
+#[repr(align(64))]
+struct Chunk {
+    /// Sample index of the newest sample of the first frame
+    first_end: u64,
+    frames: usize,
+    re: [[f32; ROW]; HALF],
+    im: [[f32; ROW]; HALF],
+    /// Power per frame, in the order in which the groups decode the channels
+    power: [[f32; COLUMNS]; CHUNK_FRAMES],
+    /// Scratch space of the filter
+    pairs: [SamplePair; PAIRS],
 }
 
-impl Channelizer {
+impl Chunk {
     fn new() -> Self {
+        Chunk {
+            first_end: 0,
+            frames: 0,
+            re: [[0.0; ROW]; HALF],
+            im: [[0.0; ROW]; HALF],
+            power: [[1.0; COLUMNS]; CHUNK_FRAMES],
+            pairs: [[0; 4]; PAIRS],
+        }
+    }
+}
+
+type Lanes = [f32; LANES];
+/// Real and imaginary parts of one value in LANES frames
+type Pair = (Lanes, Lanes);
+
+#[inline(always)]
+fn lanes(f: impl Fn(usize) -> f32) -> Lanes {
+    let mut out = [0.0; LANES];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = f(i);
+    }
+    out
+}
+
+#[inline(always)]
+fn add(a: Pair, b: Pair) -> Pair {
+    (lanes(|i| a.0[i] + b.0[i]), lanes(|i| a.1[i] + b.1[i]))
+}
+
+#[inline(always)]
+fn sub(a: Pair, b: Pair) -> Pair {
+    (lanes(|i| a.0[i] - b.0[i]), lanes(|i| a.1[i] - b.1[i]))
+}
+
+#[inline(always)]
+fn times_i(a: Pair) -> Pair {
+    (lanes(|i| -a.1[i]), a.0)
+}
+
+/// x * p + y * q
+#[inline(always)]
+fn mix<const FMA: bool>(x: Pair, p: f32, y: Pair, q: f32) -> Pair {
+    (lanes(|i| mul_add::<FMA>(x.0[i], p, y.0[i] * q)), lanes(|i| mul_add::<FMA>(x.1[i], p, y.1[i] * q)))
+}
+
+#[inline(always)]
+fn inverse_fft_4(x: [Pair; 4]) -> [Pair; 4] {
+    let (a, b, c, d) = (add(x[0], x[2]), sub(x[0], x[2]), add(x[1], x[3]), times_i(sub(x[1], x[3])));
+    [add(a, c), add(b, d), sub(a, c), sub(b, d)]
+}
+
+#[inline(always)]
+fn inverse_fft_5<const FMA: bool>(x: [Pair; 5]) -> [Pair; 5] {
+    const C1: f32 = 0.309_017;
+    const C2: f32 = -0.809_017;
+    const S1: f32 = 0.951_056_54;
+    const S2: f32 = 0.587_785_24;
+    let (a, b, c, d) = (add(x[1], x[4]), add(x[2], x[3]), sub(x[1], x[4]), sub(x[2], x[3]));
+    let (p, q) = (add(x[0], mix::<FMA>(a, C1, b, C2)), add(x[0], mix::<FMA>(a, C2, b, C1)));
+    let (r, s) = (times_i(mix::<FMA>(c, S1, d, S2)), times_i(mix::<FMA>(c, S2, d, -S1)));
+    [add(x[0], add(a, b)), add(p, r), add(q, s), sub(q, s), sub(p, r)]
+}
+
+/// Taps folded into one 20-point FFT input: the filter's 8 rows of HALF taps
+const ROWS: usize = 2 * TAPS_PER_BRANCH;
+/// Largest filter tap as an integer
+const TAP_SCALE: f32 = 32000.0;
+/// Sample pairs that a chunk needs. The last HALF samples come in as the second of a pair.
+const PAIRS: usize = PROTOTYPE_TAPS - HALF + (CHUNK_FRAMES - 1) * DECIMATION;
+
+/// A sample and the one HALF later, real parts first. Next to each other for the CPU's multiply-and-add of 16-bit pairs.
+type SamplePair = [i16; 4];
+/// Per pair of rows, the two taps for the real parts and again for the imaginary parts
+type Taps = [[[i16; 4]; HALF]; ROWS / 2];
+/// Real and imaginary parts of each FFT input, in LANES frames
+type Folded = [Lanes; 2 * HALF];
+
+struct Channelizer {
+    /// Samples as they came in: the last ones of the push before, and the new ones
+    iq: Vec<u8>,
+    next_sample: u64,
+    /// Samples before this one have been used in frames, and where that was before this push
+    framed: u64,
+    first: u64,
+    /// 1 if the wanted bins are the odd ones
+    parity: usize,
+    taps: Taps,
+    /// The filter output's scale and, per frame position within BINS samples, how it turns the two kinds of bins (cos, sin).
+    turns: [[(f32, f32); BINS / DECIMATION]; 2],
+    /// The row of `Chunk::re` that each column of `Chunk::power` comes from
+    rows: [Option<usize>; COLUMNS],
+}
+
+/// The FFT's inputs and outputs in the order of a 4 by 5 FFT without factors in between: 40 = 8 * 5 have no common factor.
+/// Returns the position of input (a, b) among BINS samples.
+const fn input_at(a: usize, b: usize) -> usize {
+    (25 * a + 16 * b) % BINS
+}
+
+/// Bin of the output that the 5-point FFT calls `m` and the 4-point FFT `c`, with `parity`.
+const fn bin_at(m: usize, c: usize, parity: usize) -> usize {
+    let mut bin = parity;
+    while (2 * bin) % 5 != m || (5 * bin) % 8 != 2 * c + parity {
+        bin += 2;
+    }
+    bin
+}
+
+/// `bin_at` for both parities. Constant, so that the FFT is one piece of straight code.
+const BINS_OUT: [[[usize; 4]; 5]; 2] = {
+    let mut out = [[[0; 4]; 5]; 2];
+    let mut i = 0;
+    while i < 2 * 5 * 4 {
+        out[i / 20][i / 4 % 5][i % 4] = bin_at(i / 4 % 5, i % 4, i / 20);
+        i += 1;
+    }
+    out
+};
+
+impl Channelizer {
+    fn new(parity: usize, rows: [Option<usize>; COLUMNS]) -> Self {
+        let reversed: Vec<f32> = prototype_filter().into_iter().rev().collect();
+        let scale = TAP_SCALE / reversed.iter().fold(0f32, |max, t| max.max(t.abs()));
+        // Samples BINS / 2 apart differ in sign for the odd bins.
+        let sign = |half: usize| if half % 2 == 1 && parity == 1 { -1.0 } else { 1.0 };
+        let mut taps = [[[0i16; 4]; HALF]; ROWS / 2];
+        for at in (0..HALF).map(|i| input_at(i / 5, i % 5)) {
+            let (i, input_sign) = (at % HALF, sign(at / HALF));
+            for (pair, taps) in taps.iter_mut().enumerate() {
+                let tap = |row: usize| (reversed[(2 * pair + row) * HALF + i] * scale * input_sign * sign(row)).round() as i16;
+                taps[i] = [tap(0), tap(1), tap(0), tap(1)];
+            }
+        }
         Channelizer {
-            taps_reversed: prototype_filter().into_iter().rev().collect(),
-            tail_re: vec![0.0; PROTOTYPE_TAPS - 1],
-            tail_im: vec![0.0; PROTOTYPE_TAPS - 1],
+            iq: vec![0; 2 * (PROTOTYPE_TAPS - 1)],
             next_sample: 0,
-            fft: FftPlanner::new().plan_fft_inverse(BINS),
-            twiddles: (0..BINS).map(|i| Complex32::from_polar(1.0, -2.0 * std::f32::consts::PI * i as f32 / BINS as f32)).collect(),
+            framed: 0,
+            first: 0,
+            parity,
+            taps,
+            turns: std::array::from_fn(|kind| {
+                std::array::from_fn(|q| {
+                    let (cos, sin) = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)][(3 - q) * (2 * kind + parity) % 4];
+                    (cos / scale, sin / scale)
+                })
+            }),
+            rows,
         }
     }
 
-    /// Returns the sample index of each new frame's newest sample, and the frames' BINS bins each.
-    fn push(&mut self, iq: &[u8]) -> (Vec<u64>, Vec<Complex32>) {
-        let keep = PROTOTYPE_TAPS - 1;
-        let (mut re, mut im) = (std::mem::take(&mut self.tail_re), std::mem::take(&mut self.tail_im));
-        re.extend(iq.as_chunks::<2>().0.iter().map(|s| s[0] as i8 as f32));
-        im.extend(iq.as_chunks::<2>().0.iter().map(|s| s[1] as i8 as f32));
-        let first = self.next_sample;
-        self.next_sample += (re.len() - keep) as u64;
+    /// Starts again at sample `pos`, with silence before it.
+    fn restart(&mut self, pos: u64) {
+        (self.next_sample, self.framed) = (pos, pos);
+        self.iq.clear();
+        self.iq.resize(2 * (PROTOTYPE_TAPS - 1), 0);
+    }
+
+    /// Takes in samples. Returns the sample index of the first new frame's newest sample, and how many frames there are.
+    /// Frames come in whole parts. Samples left over wait for the next push.
+    fn load(&mut self, iq: &[u8]) -> (u64, usize) {
+        let keep = 2 * (PROTOTYPE_TAPS - 1) + 2 * (self.next_sample - self.framed) as usize;
+        let used = self.iq.len() - keep;
+        self.iq.copy_within(used.., 0);
+        self.iq.truncate(keep);
+        self.iq.extend_from_slice(&iq[..iq.len() / 2 * 2]);
+        self.next_sample += (iq.len() / 2) as u64;
         let d = DECIMATION as u64;
-        let ends: Vec<u64> = (first + (d - 1 - first % d)..self.next_sample).step_by(DECIMATION).collect();
-        let mut bins = vec![Complex32::default(); ends.len() * BINS];
-        let run = |ends: &[u64], bins: &mut [Complex32]| {
-            let mut scratch = vec![Complex32::default(); self.fft.get_inplace_scratch_len()];
-            for (&end, bins) in ends.iter().zip(bins.as_chunks_mut::<BINS>().0.iter_mut()) {
-                let at = (end - first) as usize;
-                self.frame(&re[at..at + PROTOTYPE_TAPS], &im[at..at + PROTOTYPE_TAPS], end, bins, &mut scratch);
-            }
-        };
-        if ends.len() < PARALLEL_MIN_FRAMES {
-            run(&ends, &mut bins);
-        } else {
-            let per = ends.len().div_ceil(THREADS);
-            let run = &run;
-            std::thread::scope(|s| {
-                for (ends, bins) in ends.chunks(per).zip(bins.chunks_mut(per * BINS)) {
-                    s.spawn(move || run(ends, bins));
-                }
-            });
-        }
-        self.tail_re = re.split_off(re.len() - keep);
-        self.tail_im = im.split_off(im.len() - keep);
-        (ends, bins)
+        let first_end = self.framed + (d - 1 - self.framed % d);
+        self.first = self.framed;
+        let frames = (self.next_sample.saturating_sub(first_end) as usize).div_ceil(DECIMATION) / PART_FRAMES * PART_FRAMES;
+        self.framed += (frames * DECIMATION) as u64;
+        (first_end, frames)
     }
 
-    fn frame(&self, wr: &[f32], wi: &[f32], newest_sample: u64, bins: &mut [Complex32], scratch: &mut [Complex32]) {
-        let mut ar = [0f32; BINS];
-        let mut ai = [0f32; BINS];
-        let branches =
-            self.taps_reversed.as_chunks::<BINS>().0.iter().zip(wr.as_chunks::<BINS>().0.iter().zip(wi.as_chunks::<BINS>().0.iter()));
-        for (taps, (re, im)) in branches {
-            for (((acc_re, acc_im), &tap), (&x_re, &x_im)) in ar.iter_mut().zip(&mut ai).zip(taps).zip(re.iter().zip(im)) {
-                *acc_re += tap * x_re;
-                *acc_im += tap * x_im;
+    /// Fills the chunk with `frames` frames, the first of which ends at sample `first_end`.
+    fn run(&self, first_end: u64, frames: usize, out: &mut Chunk) {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: the CPU has AVX2 and FMA.
+            return unsafe { self.run_avx2(first_end, frames, out) };
+        }
+        self.run_with::<false>(first_end, frames, out, pair_up, fold, transpose)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn run_avx2(&self, first_end: u64, frames: usize, out: &mut Chunk) {
+        // SAFETY: the caller made sure that the CPU has AVX2.
+        self.run_with::<true>(
+            first_end,
+            frames,
+            out,
+            #[inline(always)]
+            |iq, pairs| unsafe { avx2::pair_up(iq, pairs) },
+            #[inline(always)]
+            |pairs, taps, out| unsafe { avx2::fold(pairs, taps, out) },
+            #[inline(always)]
+            |x| unsafe { avx2::transpose(x) },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn run_with<const FMA: bool>(
+        &self,
+        first_end: u64,
+        frames: usize,
+        out: &mut Chunk,
+        pair_up: impl Fn(&[[u8; 2]], &mut [SamplePair]),
+        fold: impl Fn(&[SamplePair], &Taps, &mut Folded),
+        transpose: impl Fn(&mut [Lanes; LANES]),
+    ) {
+        out.first_end = first_end;
+        out.frames = frames;
+        // In `iq` the frame that ends at sample `self.first` starts at 0.
+        let from = (first_end - self.first) as usize;
+        let used = PROTOTYPE_TAPS - HALF + (frames - 1) * DECIMATION;
+        pair_up(&self.iq.as_chunks::<2>().0[from..from + used + HALF], &mut out.pairs[..used]);
+        let q = (first_end % BINS as u64) as usize / DECIMATION;
+        let turns = self.turns.map(|t| (lanes(|i| t[(q + i) % 4].0), lanes(|i| t[(q + i) % 4].1)));
+        let mut x: Folded = [[0.0; LANES]; 2 * HALF];
+        for at in (0..frames).step_by(LANES) {
+            let start = at * DECIMATION;
+            fold(&out.pairs[start..start + PROTOTYPE_TAPS - HALF + (LANES - 1) * DECIMATION], &self.taps, &mut x);
+            let mut power = [[1f32; LANES]; COLUMNS];
+            let mut by_row = [[0f32; LANES]; HALF];
+            if self.parity == 1 {
+                self.fft::<FMA, 1>(&x, &turns, at, out, &mut by_row);
+            } else {
+                self.fft::<FMA, 0>(&x, &turns, at, out, &mut by_row);
+            }
+            for (power, row) in power.iter_mut().zip(&self.rows) {
+                if let Some(row) = row {
+                    *power = by_row[*row];
+                }
+            }
+            for (block, power) in power.as_chunks_mut::<LANES>().0.iter_mut().enumerate() {
+                transpose(power);
+                for (out, power) in out.power[at..at + LANES].iter_mut().zip(power) {
+                    out.as_chunks_mut::<LANES>().0[block] = *power;
+                }
             }
         }
-        for (r, bin) in bins.iter_mut().enumerate() {
-            *bin = Complex32::new(ar[BINS - 1 - r], ai[BINS - 1 - r]);
+    }
+
+    /// Writes LANES frames of all bins from frame `at` on, and their power.
+    #[inline(always)]
+    fn fft<const FMA: bool, const PARITY: usize>(
+        &self,
+        x: &Folded,
+        turns: &[(Lanes, Lanes); 2],
+        at: usize,
+        out: &mut Chunk,
+        power: &mut [Lanes; HALF],
+    ) {
+        // The samples are in reverse order, so this needs a forward FFT: an inverse one with real and imaginary parts swapped.
+        let input = |a: usize, b: usize| {
+            let i = input_at(a, b) % HALF;
+            (x[2 * i + 1], x[2 * i])
+        };
+        let mut fives = [[([0f32; LANES], [0f32; LANES]); 5]; 4];
+        for (a, five) in fives.iter_mut().enumerate() {
+            *five = inverse_fft_5::<FMA>([input(a, 0), input(a, 1), input(a, 2), input(a, 3), input(a, 4)]);
         }
-        self.fft.process_with_scratch(bins, scratch);
-        let newest = (newest_sample % BINS as u64) as usize;
-        for (k, bin) in bins.iter_mut().enumerate() {
-            *bin *= self.twiddles[(k * newest) % BINS];
+        for m in 0..5 {
+            let mut four = [fives[0][m], fives[1][m], fives[2][m], fives[3][m]];
+            if PARITY == 1 {
+                const H: f32 = std::f32::consts::FRAC_1_SQRT_2;
+                let (one, three) = (four[1], four[3]);
+                four[1] = (lanes(|i| (one.0[i] - one.1[i]) * H), lanes(|i| (one.0[i] + one.1[i]) * H));
+                four[2] = times_i(four[2]);
+                four[3] = (lanes(|i| (three.0[i] + three.1[i]) * -H), lanes(|i| (three.0[i] - three.1[i]) * H));
+            }
+            for (c, (im, re)) in inverse_fft_4(four).into_iter().enumerate() {
+                let bin = BINS_OUT[PARITY][m][c];
+                let (row, (cos, sin)) = (bin / 2, &turns[bin / 2 % 2]);
+                let turned_re = lanes(|i| mul_add::<FMA>(re[i], cos[i], -(im[i] * sin[i])));
+                let turned_im = lanes(|i| mul_add::<FMA>(re[i], sin[i], im[i] * cos[i]));
+                power[row] = lanes(|i| mul_add::<FMA>(turned_re[i], turned_re[i], turned_im[i] * turned_im[i]));
+                out.re[row][at..at + LANES].copy_from_slice(&turned_re);
+                out.im[row][at..at + LANES].copy_from_slice(&turned_im);
+            }
+        }
+    }
+}
+
+/// Pairs each sample with the one HALF later.
+fn pair_up(iq: &[[u8; 2]], out: &mut [SamplePair]) {
+    for ((a, b), out) in iq.iter().zip(&iq[HALF..]).zip(out) {
+        *out = [a[0], b[0], a[1], b[1]].map(|v| i16::from(v as i8));
+    }
+}
+
+/// Filters LANES frames, which start DECIMATION samples apart, and adds up what falls on the same FFT input.
+fn fold(pairs: &[SamplePair], taps: &Taps, out: &mut Folded) {
+    for lane in 0..LANES {
+        for i in 0..HALF {
+            let (mut re, mut im) = (0i32, 0i32);
+            for (row, taps) in taps.iter().enumerate() {
+                let (x, t) = (pairs[lane * DECIMATION + row * BINS + i], taps[i]);
+                re += i32::from(x[0]) * i32::from(t[0]) + i32::from(x[1]) * i32::from(t[1]);
+                im += i32::from(x[2]) * i32::from(t[2]) + i32::from(x[3]) * i32::from(t[3]);
+            }
+            (out[2 * i][lane], out[2 * i + 1][lane]) = (re as f32, im as f32);
+        }
+    }
+}
+
+fn transpose(x: &mut [Lanes; LANES]) {
+    for i in 0..LANES {
+        for j in 0..i {
+            (x[i][j], x[j][i]) = (x[j][i], x[i][j]);
+        }
+    }
+}
+
+/// The same as the functions above
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{
+        Folded, Gate, Lanes, SamplePair, Sliced, Slicer, Taps, BINS, COLUMNS, DECIMATION, GROUP, HALF, HOLD_SAMPLES_16_US, LANES,
+        NOISE_SMOOTHING, PART_FRAMES, POWER_SMOOTHING, PROTOTYPE_TAPS, ROWS, SOFT_LIMIT, SOFT_SCALE, STEP_HISTORY, SYNC_SYMBOLS,
+        TRIGGER_OVER_NOISE,
+    };
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub unsafe fn pair_up(iq: &[[u8; 2]], out: &mut [SamplePair]) {
+        const N: usize = 8;
+        let n = out.len().min(iq.len().saturating_sub(HALF));
+        let whole = n / N * N;
+        for i in (0..whole).step_by(N) {
+            // SAFETY: i + N + HALF <= iq.len() and i + N <= out.len()
+            unsafe {
+                let a = _mm_loadu_si128(iq.as_ptr().add(i).cast());
+                let b = _mm_loadu_si128(iq.as_ptr().add(i + HALF).cast());
+                let to = out.as_mut_ptr().add(i).cast::<__m256i>();
+                _mm256_storeu_si256(to, _mm256_cvtepi8_epi16(_mm_unpacklo_epi8(a, b)));
+                _mm256_storeu_si256(to.add(1), _mm256_cvtepi8_epi16(_mm_unpackhi_epi8(a, b)));
+            }
+        }
+        super::pair_up(&iq[whole..], &mut out[whole..]);
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub unsafe fn fold(pairs: &[SamplePair], taps: &Taps, out: &mut Folded) {
+        const PER_VECTOR: usize = 4;
+        assert!(pairs.len() >= PROTOTYPE_TAPS - HALF + (LANES - 1) * DECIMATION);
+        for (v, out) in out.as_chunks_mut::<LANES>().0.iter_mut().enumerate() {
+            let mut sums = [_mm256_setzero_ps(); LANES];
+            // SAFETY: the last sample read is (LANES - 1) * DECIMATION + (ROWS / 2 - 1) * BINS + HALF - 1, checked above.
+            unsafe {
+                let taps: [__m256i; ROWS / 2] =
+                    std::array::from_fn(|row| _mm256_loadu_si256(taps[row].as_ptr().add(v * PER_VECTOR).cast()));
+                for (lane, sum) in sums.iter_mut().enumerate() {
+                    let at = pairs.as_ptr().add(lane * DECIMATION + v * PER_VECTOR);
+                    let row = |row: usize| _mm256_madd_epi16(_mm256_loadu_si256(at.add(row * BINS).cast()), taps[row]);
+                    *sum = _mm256_cvtepi32_ps(_mm256_add_epi32(_mm256_add_epi32(row(0), row(1)), _mm256_add_epi32(row(2), row(3))));
+                }
+                store(turn(sums), out);
+            }
+        }
+    }
+
+    /// Symbol steps as the recorder keeps them
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub unsafe fn quantise(steps: &[f32; PART_FRAMES]) -> [i8; PART_FRAMES] {
+        const { assert!(PART_FRAMES == 32) };
+        let mut out = [0i8; PART_FRAMES];
+        // SAFETY: there are 4 vectors of steps and one of output.
+        unsafe {
+            let v: [__m256i; 4] = std::array::from_fn(|i| {
+                _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_loadu_ps(steps.as_ptr().add(8 * i)), _mm256_set1_ps(SOFT_SCALE)))
+            });
+            let packed = _mm256_packs_epi16(_mm256_packs_epi32(v[0], v[1]), _mm256_packs_epi32(v[2], v[3]));
+            // Packing works on both halves of the vectors separately: put the groups of 4 back in order.
+            let ordered = _mm256_permutevar8x32_epi32(packed, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+            _mm256_storeu_si256(out.as_mut_ptr().cast(), _mm256_max_epi8(ordered, _mm256_set1_epi8(-(SOFT_LIMIT as i8))));
+        }
+        out
+    }
+
+    /// `Slicer::push` for 4 samples per symbol
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    pub unsafe fn slice_1m(s: &mut Slicer, start: usize, steps: &[f32; PART_FRAMES]) -> Sliced {
+        const SPS: usize = 4;
+        assert!(start.is_multiple_of(SPS));
+        let mut out = [0u32; PART_FRAMES];
+        let mut rising = 0;
+        let (count, top) = (_mm_set1_ps(SYNC_SYMBOLS as f32), _mm_set1_epi32(i32::MIN));
+        // SAFETY: indices below STEP_HISTORY that are multiples of 4 leave room for 4 values.
+        unsafe {
+            let at = |s: &Slicer, n: usize| _mm_loadu_ps(s.steps.as_ptr().add(n % STEP_HISTORY));
+            let (mut sum, mut bits) = (_mm_loadu_ps(s.sum.as_ptr()), _mm_loadu_si128(s.bits.as_ptr().cast()));
+            let mut before = at(s, start.wrapping_sub(SPS));
+            for i in (0..PART_FRAMES).step_by(4) {
+                let n = start + i;
+                let v = _mm_loadu_ps(steps.as_ptr().add(i));
+                rising |= (_mm_movemask_ps(_mm_cmpgt_ps(v, before)) as u32) << i;
+                before = v;
+                sum = _mm_add_ps(sum, _mm_sub_ps(v, at(s, n.wrapping_sub(SPS * SYNC_SYMBOLS))));
+                let bit = _mm_and_si128(_mm_castps_si128(_mm_cmpgt_ps(_mm_mul_ps(v, count), sum)), top);
+                bits = _mm_or_si128(_mm_srli_epi32::<1>(bits), bit);
+                _mm_storeu_si128(out.as_mut_ptr().add(i).cast(), bits);
+                _mm_storeu_ps(s.steps.as_mut_ptr().add(n % STEP_HISTORY), v);
+            }
+            _mm_storeu_ps(s.sum.as_mut_ptr(), sum);
+            _mm_storeu_si128(s.bits.as_mut_ptr().cast(), bits);
+        }
+        Sliced { bits: out, preamble: s.preamble::<SPS>(rising) }
+    }
+
+    /// `Slicer::push` for 2 samples per symbol: a vector holds two symbols of both phases.
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    pub unsafe fn slice_2m(s: &mut Slicer, start: usize, steps: &[f32; PART_FRAMES]) -> Sliced {
+        const SPS: usize = 2;
+        assert!(start.is_multiple_of(4));
+        let mut out = [0u32; PART_FRAMES];
+        let mut rising = 0;
+        let (count, top) = (_mm_set1_ps(SYNC_SYMBOLS as f32), _mm_set1_epi32(i32::MIN));
+        let (zero, shifts) = (_mm_setzero_ps(), _mm_setr_epi32(1, 1, 2, 2));
+        // SAFETY: indices below STEP_HISTORY that are multiples of 4 leave room for 4 values.
+        unsafe {
+            let at = |s: &Slicer, n: usize| _mm_loadu_ps(s.steps.as_ptr().add(n % STEP_HISTORY));
+            // Both hold the state after the newest symbol of each phase, twice.
+            let mut sum = _mm_setr_ps(s.sum[0], s.sum[1], s.sum[0], s.sum[1]);
+            let mut bits = _mm_setr_epi32(s.bits[0] as i32, s.bits[1] as i32, s.bits[0] as i32, s.bits[1] as i32);
+            let mut before = at(s, start.wrapping_sub(4));
+            for i in (0..PART_FRAMES).step_by(4) {
+                let n = start + i;
+                let v = _mm_loadu_ps(steps.as_ptr().add(i));
+                rising |= (_mm_movemask_ps(_mm_cmpgt_ps(v, _mm_shuffle_ps::<0b01_00_11_10>(before, v))) as u32) << i;
+                before = v;
+                let change = _mm_sub_ps(v, at(s, n.wrapping_sub(SPS * SYNC_SYMBOLS)));
+                let sums = _mm_add_ps(sum, _mm_add_ps(change, _mm_movelh_ps(zero, change)));
+                sum = _mm_movehl_ps(sums, sums);
+                let bit = _mm_and_si128(_mm_castps_si128(_mm_cmpgt_ps(_mm_mul_ps(v, count), sums)), top);
+                let first_bit = _mm_srli_epi32::<1>(_mm_slli_si128::<8>(bit));
+                let all = _mm_or_si128(_mm_or_si128(_mm_srlv_epi32(bits, shifts), bit), first_bit);
+                bits = _mm_unpackhi_epi64(all, all);
+                _mm_storeu_si128(out.as_mut_ptr().add(i).cast(), all);
+                _mm_storeu_ps(s.steps.as_mut_ptr().add(n % STEP_HISTORY), v);
+            }
+            _mm_storeu_ps(s.sum.as_mut_ptr(), sum);
+            _mm_storeu_si128(s.bits.as_mut_ptr().cast(), bits);
+        }
+        Sliced { bits: out, preamble: s.preamble::<SPS>(rising) }
+    }
+
+    /// `Gate::run_checked` without LIMIT
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn gate(gate: &mut Gate, power: &[[f32; COLUMNS]], column: usize, held: &mut [[i32; GROUP]]) {
+        const N: usize = 4;
+        const BLOCKS: usize = GROUP / N;
+        const { assert!(GROUP.is_multiple_of(N)) };
+        assert!(column + GROUP <= COLUMNS && power.len() == held.len());
+        let float = |x: &[f32; GROUP]| -> [__m128; BLOCKS] { std::array::from_fn(|b| unsafe { _mm_loadu_ps(x.as_ptr().add(b * N)) }) };
+        let int =
+            |x: &[i32; GROUP]| -> [__m128i; BLOCKS] { std::array::from_fn(|b| unsafe { _mm_loadu_si128(x.as_ptr().add(b * N).cast()) }) };
+        let (mut noise, mut smoothed, mut hold, mut busy) =
+            (float(&gate.noise), float(&gate.smoothed_power), int(&gate.hold), int(&gate.busy));
+        let (keep_power, new_power) = (_mm_set1_ps(1.0 - POWER_SMOOTHING), _mm_set1_ps(POWER_SMOOTHING));
+        let (keep_noise, new_noise) = (_mm_set1_ps(1.0 - NOISE_SMOOTHING), _mm_set1_ps(NOISE_SMOOTHING));
+        let (trigger, start, one, zero) =
+            (_mm_set1_ps(TRIGGER_OVER_NOISE), _mm_set1_epi32(HOLD_SAMPLES_16_US), _mm_set1_epi32(1), _mm_setzero_si128());
+        for (power, held) in power.iter().zip(held) {
+            for b in 0..BLOCKS {
+                // SAFETY: column + GROUP <= COLUMNS, checked above.
+                let p = unsafe { _mm_loadu_ps(power.as_ptr().add(column + b * N)) };
+                let s = _mm_fmadd_ps(smoothed[b], keep_power, _mm_mul_ps(p, new_power));
+                let on = _mm_castps_si128(_mm_cmpgt_ps(s, _mm_mul_ps(noise[b], trigger)));
+                let n = _mm_fmadd_ps(noise[b], keep_noise, _mm_mul_ps(p, new_noise));
+                let idle = _mm_andnot_si128(on, _mm_cmpeq_epi32(hold[b], zero));
+                noise[b] = _mm_blendv_ps(noise[b], n, _mm_castsi128_ps(idle));
+                let h = _mm_blendv_epi8(_mm_max_epi32(_mm_sub_epi32(hold[b], one), zero), start, on);
+                busy[b] = _mm_and_si128(_mm_add_epi32(busy[b], one), _mm_cmpgt_epi32(h, zero));
+                smoothed[b] = s;
+                hold[b] = h;
+                // SAFETY: `held` has GROUP values.
+                unsafe { _mm_storeu_si128(held.as_mut_ptr().add(b * N).cast(), h) };
+            }
+        }
+        for b in 0..BLOCKS {
+            // SAFETY: each array has GROUP values.
+            unsafe {
+                _mm_storeu_ps(gate.noise.as_mut_ptr().add(b * N), noise[b]);
+                _mm_storeu_ps(gate.smoothed_power.as_mut_ptr().add(b * N), smoothed[b]);
+                _mm_storeu_si128(gate.hold.as_mut_ptr().add(b * N).cast(), hold[b]);
+                _mm_storeu_si128(gate.busy.as_mut_ptr().add(b * N).cast(), busy[b]);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub unsafe fn transpose(x: &mut [Lanes; LANES]) {
+        // SAFETY: each row has LANES values.
+        unsafe { store(turn(std::array::from_fn(|i| _mm256_loadu_ps(x[i].as_ptr()))), x) }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn store(x: [__m256; LANES], out: &mut [Lanes; LANES]) {
+        for (x, out) in x.into_iter().zip(out) {
+            // SAFETY: each row has LANES values.
+            unsafe { _mm256_storeu_ps(out.as_mut_ptr(), x) }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn turn(x: [__m256; LANES]) -> [__m256; LANES] {
+        let (a0, a1, a2, a3) = (
+            _mm256_unpacklo_ps(x[0], x[1]),
+            _mm256_unpackhi_ps(x[0], x[1]),
+            _mm256_unpacklo_ps(x[2], x[3]),
+            _mm256_unpackhi_ps(x[2], x[3]),
+        );
+        let (a4, a5, a6, a7) = (
+            _mm256_unpacklo_ps(x[4], x[5]),
+            _mm256_unpackhi_ps(x[4], x[5]),
+            _mm256_unpacklo_ps(x[6], x[7]),
+            _mm256_unpackhi_ps(x[6], x[7]),
+        );
+        let (b0, b1, b2, b3) = (
+            _mm256_shuffle_ps::<0x44>(a0, a2),
+            _mm256_shuffle_ps::<0xee>(a0, a2),
+            _mm256_shuffle_ps::<0x44>(a1, a3),
+            _mm256_shuffle_ps::<0xee>(a1, a3),
+        );
+        let (b4, b5, b6, b7) = (
+            _mm256_shuffle_ps::<0x44>(a4, a6),
+            _mm256_shuffle_ps::<0xee>(a4, a6),
+            _mm256_shuffle_ps::<0x44>(a5, a7),
+            _mm256_shuffle_ps::<0xee>(a5, a7),
+        );
+        [
+            _mm256_permute2f128_ps::<0x20>(b0, b4),
+            _mm256_permute2f128_ps::<0x20>(b1, b5),
+            _mm256_permute2f128_ps::<0x20>(b2, b6),
+            _mm256_permute2f128_ps::<0x20>(b3, b7),
+            _mm256_permute2f128_ps::<0x31>(b0, b4),
+            _mm256_permute2f128_ps::<0x31>(b1, b5),
+            _mm256_permute2f128_ps::<0x31>(b2, b6),
+            _mm256_permute2f128_ps::<0x31>(b3, b7),
+        ]
+    }
+}
+
+/// a * b + c. Without the CPU instruction, the exact version is a slow library call.
+#[inline(always)]
+fn mul_add<const FMA: bool>(a: f32, b: f32, c: f32) -> f32 {
+    if FMA {
+        a.mul_add(b, c)
+    } else {
+        a * b + c
+    }
+}
+
+/// Finds which channels have a carrier, for a group of channels at once.
+struct Gate {
+    noise: [f32; GROUP],
+    smoothed_power: [f32; GROUP],
+    hold: [i32; GROUP],
+    busy: [i32; GROUP],
+}
+
+/// Channels per thread, rounded up to whole vectors
+const GROUP: usize = HALF.div_ceil(THREADS).next_multiple_of(4);
+/// Channels of all groups, rounded up to whole vectors
+const COLUMNS: usize = (GROUP * THREADS).next_multiple_of(LANES);
+
+impl Gate {
+    fn new() -> Self {
+        Gate { noise: [1.0; GROUP], smoothed_power: [0.0; GROUP], hold: [0; GROUP], busy: [0; GROUP] }
+    }
+
+    /// Writes for each frame how much longer each channel counts as active. HOLD_SAMPLES_16_US means that it has a carrier now.
+    #[inline(always)]
+    fn run<const FMA: bool>(&mut self, power: &[[f32; COLUMNS]], column: usize, held: &mut [[i32; GROUP]]) {
+        #[cfg(target_arch = "x86_64")]
+        if FMA && self.busy.iter().all(|b| *b + power.len() as i32 <= MAX_BUSY_SAMPLES_4_MS) {
+            // SAFETY: with FMA set, the caller made sure that the CPU has AVX2 and FMA.
+            return unsafe { avx2::gate(self, power, column, held) };
+        }
+        if self.busy.iter().all(|b| *b + power.len() as i32 <= MAX_BUSY_SAMPLES_4_MS) {
+            self.run_checked::<FMA, false>(power, column, held);
+        } else {
+            self.run_checked::<FMA, true>(power, column, held);
+        }
+    }
+
+    /// `LIMIT`: a channel can reach the longest busy time within these frames.
+    #[inline(always)]
+    fn run_checked<const FMA: bool, const LIMIT: bool>(&mut self, power: &[[f32; COLUMNS]], column: usize, held: &mut [[i32; GROUP]]) {
+        let Gate { mut noise, mut smoothed_power, mut hold, mut busy } = *self;
+        for (power, held) in power.iter().zip(held) {
+            let Some(power) = power[column..].first_chunk::<GROUP>() else { return };
+            for c in 0..GROUP {
+                let p = power[c];
+                let s = mul_add::<FMA>(smoothed_power[c], 1.0 - POWER_SMOOTHING, p * POWER_SMOOTHING);
+                let on = s > TRIGGER_OVER_NOISE * noise[c];
+                let idle = !on & (hold[c] == 0);
+                let n = mul_add::<FMA>(noise[c], 1.0 - NOISE_SMOOTHING, p * NOISE_SMOOTHING);
+                let n = if idle { n } else { noise[c] };
+                let h = if on { HOLD_SAMPLES_16_US } else { (hold[c] - 1).max(0) };
+                let b = if h > 0 { busy[c] + 1 } else { 0 };
+                // Busy for this long is no packet but a new noise level.
+                let too_long = LIMIT & (b > MAX_BUSY_SAMPLES_4_MS);
+                noise[c] = if too_long { s } else { n };
+                busy[c] = if too_long { 0 } else { b };
+                smoothed_power[c] = s;
+                hold[c] = h;
+                held[c] = h;
+            }
+        }
+        *self = Gate { noise, smoothed_power, hold, busy };
+    }
+}
+
+/// The channels that one thread decodes, and what it found.
+struct Group {
+    gate: Gate,
+    /// Column of the first channel in `Chunk::power`
+    column: usize,
+    channels: Vec<Channel>,
+    /// What the gate writes for the chunk being decoded
+    held: Box<[[i32; GROUP]; CHUNK_FRAMES]>,
+    out: Vec<Packet>,
+    bursts: Vec<Burst>,
+}
+
+/// What the gate saw of one channel in a chunk
+#[derive(Clone, Copy)]
+struct Signal<'a> {
+    power: &'a [[f32; COLUMNS]; CHUNK_FRAMES],
+    column: usize,
+    held: &'a [[i32; GROUP]; CHUNK_FRAMES],
+    lane: usize,
+}
+
+impl Signal<'_> {
+    #[inline(always)]
+    fn power(&self, f: usize) -> f32 {
+        self.power[f][self.column]
+    }
+
+    #[inline(always)]
+    fn active(&self, f: usize) -> bool {
+        self.held[f][self.lane] > 0
+    }
+
+    #[inline(always)]
+    fn on_air(&self, f: usize) -> bool {
+        self.held[f][self.lane] == HOLD_SAMPLES_16_US
+    }
+}
+
+/// The phase step over one symbol for each sample of a part, per PHY. For 1M it comes from low-pass filtered samples.
+type SymbolSteps = [[f32; PART_FRAMES]; 2];
+
+/// A chunk is decoded in parts, so that parts without a carrier can be skipped.
+const PART_FRAMES: usize = 32;
+/// Samples before a chunk that its first symbol step needs: 4 steps, each between 2 filter outputs of 3 samples.
+const BEFORE: usize = 6;
+
+impl Group {
+    fn decode(&mut self, chunk: &Chunk, links: &Links) {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: the CPU has AVX2 and FMA.
+            return unsafe { self.decode_avx2(chunk, links) };
+        }
+        self.decode_portable::<false>(chunk, links)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn decode_avx2(&mut self, chunk: &Chunk, links: &Links) {
+        self.decode_portable::<true>(chunk, links)
+    }
+
+    #[inline(always)]
+    fn decode_portable<const FMA: bool>(&mut self, chunk: &Chunk, links: &Links) {
+        let n = chunk.frames;
+        let held = &mut *self.held;
+        self.gate.run::<FMA>(&chunk.power[..n], self.column, &mut held[..n]);
+        let mut busy = [[false; GROUP]; CHUNK_FRAMES / PART_FRAMES];
+        for (busy, held) in busy.iter_mut().zip(held[..n].chunks(PART_FRAMES)) {
+            let longest = held.iter().fold([0i32; GROUP], |mut max, held| {
+                for (max, held) in max.iter_mut().zip(held) {
+                    *max = (*max).max(*held);
+                }
+                max
+            });
+            *busy = longest.map(|h| h > 0);
+        }
+        for (lane, c) in self.channels.iter_mut().enumerate() {
+            let signal = Signal { power: &chunk.power, column: self.column + lane, held, lane };
+            for (part, busy) in busy.iter().enumerate().take(n.div_ceil(PART_FRAMES)) {
+                if busy[lane] || c.is_open() {
+                    c.decode::<FMA>(chunk, part * PART_FRAMES, signal, links, &mut self.out, &mut self.bursts);
+                }
+            }
+            c.end_chunk(chunk);
         }
     }
 }
@@ -466,8 +1153,24 @@ fn alternates(six_bits: u8) -> bool {
     six_bits == 0x15 || six_bits == 0x2a
 }
 
-fn phase_step(a: Complex32, b: Complex32) -> f32 {
-    (a.re * b.im - a.im * b.re) / ((a.norm_sqr() + b.norm_sqr()) * 0.5 + 1e-9)
+#[inline(always)]
+fn lowpass<const N: usize>(x: &[f32; N]) -> [f32; N] {
+    let mut out = [0.0; N];
+    for i in 2..N {
+        out[i] = x[i] + x[i - 1] * 2.0 + x[i - 2];
+    }
+    out
+}
+
+/// The phase step from each sample to the next, for small steps.
+#[inline(always)]
+fn phase_steps<const N: usize>(re: &[f32; N], im: &[f32; N]) -> [f32; N] {
+    let mut out = [0.0; N];
+    for i in 1..N {
+        let (a_re, a_im, b_re, b_im) = (re[i - 1], im[i - 1], re[i], im[i]);
+        out[i] = (a_re * b_im - a_im * b_re) / ((a_re * a_re + a_im * a_im + (b_re * b_re + b_im * b_im)) * 0.5 + 1e-9);
+    }
+    out
 }
 
 /// Phase steps between samples, in radians, that one bit adds to its own symbol and to the symbols before and after.
@@ -497,6 +1200,9 @@ fn phases(pulse: &[f64], sps: usize, count: usize, bit: impl Fn(i64) -> f64) -> 
     out
 }
 
+/// Per point, the real and imaginary parts of all shapes
+type Turned = [([f32; DETECT_PATTERNS], [f32; DETECT_PATTERNS]); DETECT_MAX_POINTS];
+
 /// What 3 symbols look like for every combination of their bits and the bit on either side, per PHY.
 struct Shapes {
     pulse: [Vec<f64>; 2],
@@ -515,57 +1221,99 @@ impl Shapes {
     }
 
     /// The shapes for one packet, turned by its carrier offset in radians per sample.
-    fn turned(&self, phy: u8, offset: f64) -> Box<[[Complex32; DETECT_MAX_POINTS]; DETECT_PATTERNS]> {
-        let mut out = Box::new([[Complex32::default(); DETECT_MAX_POINTS]; DETECT_PATTERNS]);
-        for (shape, phases) in out.iter_mut().zip(&self.detect[usize::from(phy)]) {
-            for (i, (c, phase)) in shape.iter_mut().zip(phases).enumerate() {
-                *c = Complex32::from_polar(1.0, -(phase + offset * i as f64) as f32);
+    fn turned(&self, phy: u8, offset: f64) -> Box<Turned> {
+        let mut out = Box::new([([0f32; DETECT_PATTERNS], [0f32; DETECT_PATTERNS]); DETECT_MAX_POINTS]);
+        for (pattern, phases) in self.detect[usize::from(phy)].iter().enumerate() {
+            for (i, (point, phase)) in out.iter_mut().zip(phases).enumerate() {
+                let c = Complex32::from_polar(1.0, -(phase + offset * i as f64) as f32);
+                (point.0[pattern], point.1[pattern]) = (c.re, c.im);
             }
         }
         out
     }
 }
 
+/// Symbol steps kept per PHY: the preamble and access address at 4 samples per symbol, and the present part, rounded up.
+const STEP_HISTORY: usize = 256;
+
+/// Slices the symbol steps of one PHY at every sample, a part at a time.
 struct Slicer {
-    rising_steps: u64,
-    last: f32,
-    window: [f32; SYNC_SYMBOLS],
-    head: usize,
-    sum: f32,
-    /// Access address bits, sliced at the mean of the window, the oldest first
-    bits: u32,
+    /// The step that ends at sample n, counted from 0, is at n % STEP_HISTORY.
+    steps: [f32; STEP_HISTORY],
+    /// Per symbol phase, the sum of the last SYNC_SYMBOLS steps, and the bits sliced at their mean, the oldest first
+    sum: [f32; 4],
+    bits: [u32; 4],
+    /// If each step was larger than the one a symbol before: one bit per sample, one value per part, the newest part last
+    rising: [u32; RISING_PARTS],
 }
 
-impl Default for Slicer {
-    fn default() -> Self {
-        Slicer { rising_steps: 0, last: 0.0, window: [0.0; SYNC_SYMBOLS], head: 0, sum: 0.0, bits: 0 }
-    }
+const RISING_PARTS: usize = 6;
+
+/// What a slicer found in one part
+#[derive(Clone, Copy)]
+struct Sliced {
+    /// The last 32 bits, which may be an access address, at each sample
+    bits: [u32; PART_FRAMES],
+    /// One bit per sample: the steps rise and fall in turn where the preamble of this access address would be.
+    preamble: u32,
 }
 
 impl Slicer {
-    fn push(&mut self, v: f32) {
-        self.rising_steps = (self.rising_steps >> 1) | (u64::from(v > self.last) << 63);
-        self.last = v;
-        self.sum += v - self.window[self.head];
-        self.bits = self.bits >> 1 | u32::from(v * SYNC_SYMBOLS as f32 > self.sum) << 31;
-        self.window[self.head] = v;
-        self.head = (self.head + 1) % SYNC_SYMBOLS;
+    fn new() -> Self {
+        Slicer { steps: [0.0; STEP_HISTORY], sum: [0.0; 4], bits: [0; 4], rising: [0; RISING_PARTS] }
     }
 
-    fn symbol(&self, oldest_first: usize) -> f32 {
-        self.window[(self.head + oldest_first) % SYNC_SYMBOLS]
+    /// Takes in the steps of the part that starts at sample `start`. `SPS` is the number of samples per symbol.
+    #[inline(always)]
+    fn push<const SPS: usize>(&mut self, start: usize, steps: &[f32; PART_FRAMES]) -> Sliced {
+        let mut bits = [0; PART_FRAMES];
+        let mut rising = 0;
+        for i in 0..PART_FRAMES {
+            let (n, phase) = (start + i, i % SPS);
+            let v = steps[i];
+            rising |= u32::from(v > self.steps[n.wrapping_sub(SPS) % STEP_HISTORY]) << i;
+            self.sum[phase] += v - self.steps[n.wrapping_sub(SPS * SYNC_SYMBOLS) % STEP_HISTORY];
+            self.bits[phase] = self.bits[phase] >> 1 | u32::from(v * SYNC_SYMBOLS as f32 > self.sum[phase]) << 31;
+            bits[i] = self.bits[phase];
+            self.steps[n % STEP_HISTORY] = v;
+        }
+        Sliced { bits, preamble: self.preamble::<SPS>(rising) }
     }
 
-    fn preamble_steps_alternate(&self) -> bool {
-        alternates((self.rising_steps >> FIRST_CLEAN_PREAMBLE_STEP) as u8 & SIX_BITS)
+    /// Where the 6 clean preamble steps before an access address rise and fall in turn.
+    #[inline(always)]
+    fn preamble<const SPS: usize>(&mut self, rising: u32) -> u32 {
+        const { assert!(AA_BITS == PART_FRAMES) };
+        self.rising.copy_within(1.., 0);
+        self.rising[RISING_PARTS - 1] = rising;
+        // The access address lasts SPS parts. Its preamble's last step is just before it.
+        let last = RISING_PARTS - 1 - SPS;
+        let two_parts = u64::from(self.rising[last]) << 32 | u64::from(self.rising[last - 1]);
+        let earlier = |symbols: usize| (two_parts >> (32 - symbols * SPS)) as u32;
+        (0..CLEAN_PREAMBLE_SYMBOLS - 1).fold(u32::MAX, |all, k| all & (earlier(k) ^ earlier(k + 1)))
     }
+
+    /// Symbol `j` of the SYNC_SYMBOLS that end at sample n
+    #[inline(always)]
+    fn symbol<const SPS: usize>(&self, n: usize, j: usize) -> f32 {
+        self.steps[n.wrapping_sub(SPS * (SYNC_SYMBOLS - 1 - j)) % STEP_HISTORY]
+    }
+}
+
+/// A part's symbol steps and what the slicers found there, per PHY
+struct Search {
+    /// The steps as the recorder keeps them
+    soft: [[i8; PART_FRAMES]; 2],
+    sliced: [Sliced; 2],
+    /// One bit per sample at which an access address may end
+    found: u32,
 }
 
 struct Rx {
     phy: u8,
     /// Sample at which the next bit starts
     bit_start: u64,
-    shapes: Box<[[Complex32; DETECT_MAX_POINTS]; DETECT_PATTERNS]>,
+    shapes: Box<Turned>,
     /// The preamble and the access address had no wrong bit.
     exact: bool,
     spec: LinkSpec,
@@ -590,42 +1338,37 @@ struct Candidate {
 
 struct Channel {
     rf: u8,
-    bin: usize,
-    prev: Complex32,
-    steps: [[f32; STEP_HISTORY]; 2],
-    lowpass_in: [Complex32; 2],
-    lowpass_out: Complex32,
+    /// Row of this channel in a chunk
+    row: usize,
+    /// The last samples of the chunk before, the oldest first
+    before: [Complex32; BEFORE],
+    /// Samples up to the one being decoded, and before this chunk
     samples: u64,
-    noise: f32,
-    smoothed_power: f32,
-    hold: u16,
-    busy: u32,
-    slicers_1m: [Slicer; 4],
-    slicers_2m: [Slicer; 2],
+    chunk_start: u64,
+    slicers: [Slicer; 2],
+    /// Sample at which the next part starts if the slicers have seen all before it
+    sliced_to: u64,
     rx: Option<Rx>,
     candidate: Option<Candidate>,
     candidate_wait: u8,
     recorder: Option<Box<Recorder>>,
+    /// A recorder to use again
+    spare: Option<Box<Recorder>>,
     iq: [Complex32; IQ_HISTORY],
     shapes: Arc<Shapes>,
 }
 
 impl Channel {
-    fn new(rf: u8, bin: usize, shapes: Arc<Shapes>) -> Self {
+    fn new(rf: u8, row: usize, shapes: Arc<Shapes>) -> Self {
         Channel {
             rf,
-            bin,
-            prev: Complex32::default(),
-            steps: [[0.0; STEP_HISTORY]; 2],
-            lowpass_in: [Complex32::default(); 2],
-            lowpass_out: Complex32::default(),
+            row,
+            before: [Complex32::default(); BEFORE],
             samples: 0,
-            noise: 1.0,
-            smoothed_power: 0.0,
-            hold: 0,
-            busy: 0,
-            slicers_1m: Default::default(),
-            slicers_2m: Default::default(),
+            chunk_start: 0,
+            slicers: [Slicer::new(), Slicer::new()],
+            sliced_to: 0,
+            spare: None,
             rx: None,
             candidate: None,
             candidate_wait: 0,
@@ -636,100 +1379,201 @@ impl Channel {
     }
 
     fn reset(&mut self) {
-        self.slicers_1m = Default::default();
-        self.slicers_2m = Default::default();
+        self.sliced_to = u64::MAX;
         self.rx = None;
         self.candidate = None;
         self.recorder = None;
     }
 
-    fn sample(&mut self, y: Complex32, t0: u64, links: &Links, out: &mut Vec<Packet>, bursts: &mut Vec<Burst>) {
-        let power = y.norm_sqr();
-        self.smoothed_power += (power - self.smoothed_power) * POWER_SMOOTHING;
-        let on_air = self.smoothed_power > TRIGGER_OVER_NOISE * self.noise;
-        if on_air {
-            self.hold = HOLD_SAMPLES_16_US;
-        } else if self.hold > 0 {
-            self.hold -= 1;
-        } else {
-            self.noise += (power - self.noise) * NOISE_SMOOTHING;
-        }
-        self.busy = if self.hold > 0 { self.busy + 1 } else { 0 };
-        if self.busy > MAX_BUSY_SAMPLES_4_MS {
-            self.noise = self.smoothed_power;
-            self.busy = 0;
-        }
-        let active = self.hold > 0;
-        self.samples += 1;
-        let lowpassed = y + self.lowpass_in[0] * 2.0 + self.lowpass_in[1];
-        let (prev, prev_lowpassed) = (self.prev, self.lowpass_out);
-        self.prev = y;
-        self.lowpass_in = [y, self.lowpass_in[0]];
-        self.lowpass_out = lowpassed;
-        if !active && self.rx.is_none() && self.candidate.is_none() && self.recorder.is_none() {
-            return;
-        }
-        self.demodulate(y, prev, lowpassed, prev_lowpassed, power, on_air, t0, links, out, bursts);
+    fn is_open(&self) -> bool {
+        self.rx.is_some() || self.candidate.is_some() || self.recorder.is_some()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    #[inline(never)]
-    fn demodulate(
+    /// A part of a chunk of this channel. Not needed for a part without a carrier, unless the channel is open.
+    #[inline(always)]
+    fn decode<const FMA: bool>(
         &mut self,
-        y: Complex32,
-        prev: Complex32,
-        lowpassed: Complex32,
-        prev_lowpassed: Complex32,
-        power: f32,
-        on_air: bool,
-        t0: u64,
+        chunk: &Chunk,
+        first: usize,
+        signal: Signal,
         links: &Links,
         out: &mut Vec<Packet>,
         bursts: &mut Vec<Burst>,
     ) {
-        self.iq[self.samples as usize % IQ_HISTORY] = y;
-        let active = self.hold > 0;
-        if !active {
-            if let Some(r) = self.recorder.take() {
-                store(*r, links, out, bursts);
-            }
-            // The carrier is gone, but the length byte asked for more: a cut packet, or a wrong length byte.
-            if let Some(mut rx) = self.rx.take() {
-                rx.bytes.truncate(rx.on_air_len);
-                self.finish(rx, links, out);
-            }
-            if self.candidate.is_none() {
-                return;
+        let end = first + PART_FRAMES;
+        let (re, im) = (&chunk.re[self.row][first..end], &chunk.im[self.row][first..end]);
+        let at = (self.chunk_start as usize + 1 + first) % IQ_HISTORY;
+        for (i, (re, im)) in re.iter().zip(im).enumerate() {
+            self.iq[(at + i) % IQ_HISTORY] = Complex32::new(*re, *im);
+        }
+        let t0 = |f: usize| chunk.first_end + (f * DECIMATION) as u64;
+        // Not needed in the middle of a packet
+        let mut searched: Option<Search> = None;
+        let mut f = first;
+        while f < end {
+            let active = signal.active(f);
+            self.samples = self.chunk_start + f as u64 + 1;
+            if self.rx.is_some() && active {
+                self.receive(signal.power(f), signal.on_air(f), links, out);
+                f += 1;
+            } else if active {
+                if searched.is_none() {
+                    searched = Some(self.slice::<FMA>(chunk, first, links));
+                }
+                let Some(search) = &searched else { return };
+                if self.candidate.is_none() {
+                    f = self.search(f..end, first, signal, search, t0, links, out, bursts);
+                } else {
+                    // A better candidate may still come.
+                    self.record(f..f + 1, first, signal, search, links, out, bursts);
+                    self.hunt(f - first, search, t0(f), links);
+                    self.after_candidate();
+                    f += 1;
+                }
+            } else {
+                if self.is_open() {
+                    self.carrier_gone(links, out, bursts);
+                }
+                f += 1;
             }
         }
-        let [lowpassed_steps, raw_steps] = &mut self.steps;
-        *raw_steps = [phase_step(prev, y), raw_steps[0], raw_steps[1], raw_steps[2]];
-        *lowpassed_steps = [phase_step(prev_lowpassed, lowpassed), lowpassed_steps[0], lowpassed_steps[1], lowpassed_steps[2]];
+    }
 
-        if self.rx.is_some() {
-            self.receive(power, on_air, links, out);
-            return;
+    /// Runs the slicers over a part.
+    #[inline(always)]
+    fn slice<const FMA: bool>(&mut self, chunk: &Chunk, first: usize, links: &Links) -> Search {
+        let start = self.chunk_start + first as u64;
+        if self.sliced_to != start {
+            self.slicers = [Slicer::new(), Slicer::new()];
         }
-        self.record(power, on_air, links, out, bursts);
-        if active {
-            self.hunt(t0, links);
+        self.sliced_to = start + PART_FRAMES as u64;
+        let steps = self.symbol_steps(chunk, first);
+        let [slicer_1m, slicer_2m] = &mut self.slicers;
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_labels))]
+        let (soft, sliced) = 'sliced: {
+            #[cfg(target_arch = "x86_64")]
+            if FMA {
+                // SAFETY: with FMA set, the caller made sure that the CPU has AVX2 and FMA.
+                break 'sliced unsafe {
+                    (
+                        [avx2::quantise(&steps[0]), avx2::quantise(&steps[1])],
+                        [avx2::slice_1m(slicer_1m, start as usize, &steps[0]), avx2::slice_2m(slicer_2m, start as usize, &steps[1])],
+                    )
+                };
+            }
+            let sliced = [
+                slicer_1m.push::<{ SAMPLES_PER_SYMBOL_1M as usize }>(start as usize, &steps[0]),
+                slicer_2m.push::<{ SAMPLES_PER_SYMBOL_2M as usize }>(start as usize, &steps[1]),
+            ];
+            (steps.map(|s| s.map(|v| (v * SOFT_SCALE).clamp(-SOFT_LIMIT, SOFT_LIMIT) as i32 as i8)), sliced)
+        };
+        let mut found = sliced[0].preamble | sliced[1].preamble;
+        for (i, (a, b)) in sliced[0].bits.iter().zip(&sliced[1].bits).enumerate() {
+            found |= u32::from(links.may_be_near(*a) | links.may_be_near(*b)) << i;
+        }
+        Search { soft, sliced, found }
+    }
+
+    /// Looks for a packet in `range` while the carrier lasts and nothing is found. The part starts at sample `first`.
+    /// Returns the next sample to decode.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn search(
+        &mut self,
+        range: Range<usize>,
+        first: usize,
+        signal: Signal,
+        search: &Search,
+        t0: impl Fn(usize) -> u64,
+        links: &Links,
+        out: &mut Vec<Packet>,
+        bursts: &mut Vec<Burst>,
+    ) -> usize {
+        let end = range.clone().find(|f| !signal.active(*f)).unwrap_or(range.end);
+        // Samples from here on are not in the recorder yet.
+        let mut unrecorded = range.start;
+        let mut found = search.found & (u32::MAX << (range.start - first));
+        while found != 0 {
+            let f = first + found.trailing_zeros() as usize;
+            found &= found - 1;
+            if f >= end {
+                break;
+            }
+            self.samples = self.chunk_start + f as u64 + 1;
+            self.record(unrecorded..f + 1, first, signal, search, links, out, bursts);
+            unrecorded = f + 1;
+            self.hunt(f - first, search, t0(f), links);
+            if self.candidate.is_some() {
+                self.after_candidate();
+                return f + 1;
+            }
+        }
+        self.record(unrecorded..end, first, signal, search, links, out, bursts);
+        end
+    }
+
+    /// Ends what was going on when the carrier went away.
+    fn carrier_gone(&mut self, links: &Links, out: &mut Vec<Packet>, bursts: &mut Vec<Burst>) {
+        if let Some(r) = self.recorder.take() {
+            self.store(r, links, out, bursts);
+        }
+        // The length byte asked for more: a cut packet, or a wrong length byte.
+        if let Some(mut rx) = self.rx.take() {
+            rx.bytes.truncate(rx.on_air_len);
+            self.finish(rx, links, out);
         }
         if self.candidate.is_some() {
-            if self.candidate_wait == 0 {
-                self.rx = self.candidate.take().map(|c| c.rx);
-                self.recorder = None;
-                self.slicers_1m = Default::default();
-                self.slicers_2m = Default::default();
-            } else {
-                self.candidate_wait -= 1;
-            }
+            self.after_candidate();
         }
     }
 
-    fn symbol_sum(&self, phy: u8) -> f32 {
-        self.steps[usize::from(phy)][..samples_per_symbol(phy) as usize].iter().sum()
+    /// Counts down to the end of the search around a candidate, then receives it.
+    fn after_candidate(&mut self) {
+        if self.candidate_wait == 0 {
+            self.rx = self.candidate.take().map(|c| c.rx);
+            self.spare = self.recorder.take().or(self.spare.take());
+            self.sliced_to = u64::MAX;
+        } else {
+            self.candidate_wait -= 1;
+        }
     }
 
+    #[inline(always)]
+    fn symbol_steps(&self, chunk: &Chunk, from: usize) -> SymbolSteps {
+        const LEN: usize = BEFORE + PART_FRAMES;
+        let (mut re, mut im) = ([0f32; LEN], [0f32; LEN]);
+        if from == 0 {
+            for (i, y) in self.before.iter().enumerate() {
+                (re[i], im[i]) = (y.re, y.im);
+            }
+            re[BEFORE..].copy_from_slice(&chunk.re[self.row][..PART_FRAMES]);
+            im[BEFORE..].copy_from_slice(&chunk.im[self.row][..PART_FRAMES]);
+        } else {
+            re.copy_from_slice(&chunk.re[self.row][from - BEFORE..from + PART_FRAMES]);
+            im.copy_from_slice(&chunk.im[self.row][from - BEFORE..from + PART_FRAMES]);
+        }
+        let low = phase_steps(&lowpass(&re), &lowpass(&im));
+        let raw = phase_steps(&re, &im);
+        let mut out = [[0f32; PART_FRAMES]; 2];
+        for (f, v) in out[0].iter_mut().enumerate() {
+            *v = low[BEFORE + f] + low[BEFORE + f - 1] + low[BEFORE + f - 2] + low[BEFORE + f - 3];
+        }
+        for (f, v) in out[1].iter_mut().enumerate() {
+            *v = raw[BEFORE + f] + raw[BEFORE + f - 1];
+        }
+        out
+    }
+
+    fn end_chunk(&mut self, chunk: &Chunk) {
+        let n = chunk.frames;
+        let (re, im) = (&chunk.re[self.row], &chunk.im[self.row]);
+        let before = self.before;
+        self.before =
+            std::array::from_fn(|i| if n + i < BEFORE { before[n + i] } else { Complex32::new(re[n + i - BEFORE], im[n + i - BEFORE]) });
+        self.chunk_start += n as u64;
+    }
+
+    #[inline(always)]
     fn receive(&mut self, power: f32, on_air: bool, links: &Links, out: &mut Vec<Packet>) {
         let Some(rx) = &mut self.rx else { return };
         let sps = samples_per_symbol(rx.phy);
@@ -742,11 +1586,17 @@ impl Channel {
         for (i, y) in y[..points].iter_mut().enumerate() {
             *y = self.iq[((rx.bit_start - sps) as usize + i) % IQ_HISTORY];
         }
+        let (mut re, mut im) = ([0f32; DETECT_PATTERNS], [0f32; DETECT_PATTERNS]);
+        for (y, (shape_re, shape_im)) in y[..points].iter().zip(rx.shapes.iter()) {
+            for (((re, im), s_re), s_im) in re.iter_mut().zip(&mut im).zip(shape_re).zip(shape_im) {
+                *re += y.re * s_re - y.im * s_im;
+                *im += y.re * s_im + y.im * s_re;
+            }
+        }
         let mut best = [0f32; 2];
-        for (pattern, shape) in rx.shapes.iter().enumerate() {
-            let sum: Complex32 = y[..points].iter().zip(shape).map(|(y, s)| y * s).sum();
+        for (pattern, (re, im)) in re.iter().zip(&im).enumerate() {
             let best = &mut best[pattern >> MIDDLE_BIT & 1];
-            *best = best.max(sum.norm_sqr());
+            *best = best.max(re * re + im * im);
         }
         rx.bit_start += sps;
         rx.byte |= u8::from(best[1] > best[0]) << rx.bit_count;
@@ -772,58 +1622,84 @@ impl Channel {
         }
     }
 
-    fn record(&mut self, power: f32, on_air: bool, links: &Links, out: &mut Vec<Packet>, bursts: &mut Vec<Burst>) {
+    /// Adds samples to the recorder, if there is one. The part starts at sample `first`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn record(
+        &mut self,
+        mut range: Range<usize>,
+        first: usize,
+        signal: Signal,
+        search: &Search,
+        links: &Links,
+        out: &mut Vec<Packet>,
+        bursts: &mut Vec<Burst>,
+    ) {
         let Some(r) = &mut self.recorder else { return };
-        for (phy, soft) in r.burst.soft.iter_mut().enumerate() {
-            let v: f32 = self.steps[phy][..samples_per_symbol(phy as u8) as usize].iter().sum();
-            soft.push((v * SOFT_SCALE).clamp(-SOFT_LIMIT, SOFT_LIMIT) as i8);
+        let had = r.burst.soft[0].len();
+        range.end = range.end.min(range.start + RAW_BURST_SAMPLES - had);
+        for (soft, part) in r.burst.soft.iter_mut().zip(&search.soft) {
+            soft.extend_from_slice(&part[range.start - first..range.end - first]);
         }
-        if on_air {
-            r.power_sum += power;
-            r.on_air_samples += 1;
-            r.burst.on_air = r.burst.soft[usize::from(PHY_1M)].len();
+        for (i, f) in range.enumerate() {
+            if signal.on_air(f) {
+                r.power_sum += signal.power(f);
+                r.on_air_samples += 1;
+                r.burst.on_air = had + i + 1;
+            }
         }
-        if r.burst.soft[usize::from(PHY_1M)].len() >= RAW_BURST_SAMPLES {
+        if r.burst.soft[0].len() >= RAW_BURST_SAMPLES {
             if let Some(r) = self.recorder.take() {
-                store(*r, links, out, bursts);
+                self.store(r, links, out, bursts);
             }
         }
     }
 
-    fn hunt(&mut self, t0: u64, links: &Links) {
-        for phy in [PHY_1M, PHY_2M] {
-            let sps = samples_per_symbol(phy);
-            let phase = (self.samples % sps) as usize;
-            let v = self.symbol_sum(phy);
-            let s = if phy == PHY_1M { &mut self.slicers_1m[phase] } else { &mut self.slicers_2m[phase] };
-            s.push(v);
-            if let Some((aa, spec)) = links.near(s.bits) {
-                self.sync(phy, aa, spec, false, t0);
+    /// Checks if an access address ends at sample `i` of the part.
+    #[inline(always)]
+    fn hunt(&mut self, i: usize, search: &Search, t0: u64, links: &Links) {
+        self.hunt_phy::<{ SAMPLES_PER_SYMBOL_1M as usize }>(PHY_1M, i, search, t0, links);
+        self.hunt_phy::<{ SAMPLES_PER_SYMBOL_2M as usize }>(PHY_2M, i, search, t0, links);
+    }
+
+    #[inline(always)]
+    fn hunt_phy<const SPS: usize>(&mut self, phy: u8, i: usize, search: &Search, t0: u64, links: &Links) {
+        let sliced = &search.sliced[usize::from(phy)];
+        if let Some((aa, spec)) = links.near(sliced.bits[i]) {
+            self.sync(phy, aa, spec, false, t0);
+        }
+        if sliced.preamble >> i & 1 != 0 {
+            self.hunt_unknown::<SPS>(phy, t0, links);
+        }
+    }
+
+    /// The preamble may be right: slices the access address at the preamble's mean.
+    #[inline(never)]
+    fn hunt_unknown<const SPS: usize>(&mut self, phy: u8, t0: u64, links: &Links) {
+        {
+            let (s, newest) = (&self.slicers[usize::from(phy)], self.samples as usize - 1);
+            let clean: [f32; CLEAN_PREAMBLE_SYMBOLS] = std::array::from_fn(|j| s.symbol::<SPS>(newest, SKIPPED_PREAMBLE_SYMBOLS + j));
+            let preamble_mean = clean.iter().sum::<f32>() / clean.len() as f32;
+            let above = |symbols: &[f32]| symbols.iter().rev().fold(0u64, |b, v| b << 1 | u64::from(*v > preamble_mean));
+            if !alternates(above(&clean) as u8) {
+                return;
             }
-            let s = if phy == PHY_1M { &self.slicers_1m[phase] } else { &self.slicers_2m[phase] };
-            if !s.preamble_steps_alternate() {
-                continue;
-            }
-            let preamble_mean = (SKIPPED_PREAMBLE_SYMBOLS..PREAMBLE_BITS).map(|j| s.symbol(j)).sum::<f32>()
-                / (PREAMBLE_BITS - SKIPPED_PREAMBLE_SYMBOLS) as f32;
-            let bits = (0..SYNC_SYMBOLS).fold(0u64, |b, j| b | u64::from(s.symbol(j) > preamble_mean) << j);
-            if !alternates(bits as u8 >> SKIPPED_PREAMBLE_SYMBOLS) {
-                continue;
-            }
+            let symbols: [f32; SYNC_SYMBOLS] = std::array::from_fn(|j| s.symbol::<SPS>(newest, j));
+            let bits = above(&symbols);
             let aa = (bits >> PREAMBLE_BITS) as u32;
-            if let Some(spec) = links.known.get(&aa) {
-                self.sync(phy, aa, *spec, true, t0);
-                continue;
+            if let Some(spec) = links.exact(aa) {
+                self.sync(phy, aa, spec, true, t0);
+                return;
             }
             if self.recorder.as_ref().is_some_and(|r| r.burst.soft[usize::from(PHY_1M)].len() > SYNC_SEARCH_SAMPLES) {
-                continue;
+                return;
             }
             let (mut one, mut zero) = (0.0, 0.0);
-            for j in 0..SYNC_SYMBOLS {
+            for (j, v) in symbols.iter().enumerate() {
                 if bits >> j & 1 != 0 {
-                    one += s.symbol(j)
+                    one += v
                 } else {
-                    zero += s.symbol(j)
+                    zero += v
                 }
             }
             let ones = bits.count_ones() as f32;
@@ -831,16 +1707,15 @@ impl Channel {
             let eye = one - zero;
             let thresh = (one + zero) / 2.0;
             let sync_air_bits = preamble_air_bits(phy) + AA_BITS as u64;
-            let fo_khz = thresh / sps as f32 * BIN_FS as f32 / (2.0 * std::f32::consts::PI) / 1e3;
+            let fo_khz = thresh / SPS as f32 * BIN_FS as f32 / (2.0 * std::f32::consts::PI) / 1e3;
             let pos = t0.saturating_sub(sync_air_bits * symbol_samples(phy));
             let rf = self.rf;
-            let r = self.recorder.get_or_insert_with(|| {
-                Box::new(Recorder {
-                    burst: Burst { pos, rf, rssi_dbfs: 0.0, syncs: vec![], soft: Default::default(), on_air: 0 },
-                    power_sum: 0.0,
-                    on_air_samples: 0,
-                })
-            });
+            if self.recorder.is_none() {
+                let mut r = self.spare.take().unwrap_or_else(|| Box::new(Recorder::new()));
+                r.start(pos, rf);
+                self.recorder = Some(r);
+            }
+            let Some(r) = &mut self.recorder else { return };
             r.burst.syncs.push(Sync { aa, phy, at: r.burst.soft[usize::from(phy)].len(), thresh, eye, pos, fo_khz });
         }
     }
@@ -917,6 +1792,17 @@ impl Channel {
         self.candidate = Some(Candidate { fit, rx });
     }
 
+    /// Decodes a recorded burst if its link is known by now, or else keeps a copy.
+    fn store(&mut self, mut r: Box<Recorder>, links: &Links, out: &mut Vec<Packet>, bursts: &mut Vec<Burst>) {
+        r.burst.rssi_dbfs = rssi_dbfs(r.power_sum, r.on_air_samples.max(1) as f32);
+        if let Some((sync, spec)) = r.burst.watched(&links.known) {
+            out.extend(r.burst.decode(&sync, &spec));
+        } else {
+            bursts.push(r.burst.clone());
+        }
+        self.spare = Some(r);
+    }
+
     fn finish(&self, rx: Rx, links: &Links, out: &mut Vec<Packet>) {
         if rx.bytes.len() < AA_LEN + HEADER_LEN {
             return;
@@ -926,7 +1812,7 @@ impl Channel {
             return;
         }
         if crc_ok && rx.aa == ADV_AA {
-            follow_new_connection(&rx.bytes, links.watch);
+            follow_new_connection(&rx.bytes, &links.watch);
         }
         let sliced_bits = (rx.bytes.len() - AA_LEN) as f32 * 8.0;
         out.push(Packet {
@@ -942,19 +1828,6 @@ impl Channel {
     }
 }
 
-fn store(r: Recorder, links: &Links, out: &mut Vec<Packet>, bursts: &mut Vec<Burst>) {
-    let mut b = r.burst;
-    b.rssi_dbfs = rssi_dbfs(r.power_sum, r.on_air_samples.max(1) as f32);
-    let hit = b.watched(links.known);
-    if let Some((sync, spec)) = hit {
-        out.extend(b.decode(&sync, &spec));
-        return;
-    }
-    b.syncs.shrink_to_fit();
-    b.soft.iter_mut().for_each(Vec::shrink_to_fit);
-    bursts.push(b);
-}
-
 fn follow_new_connection(air: &[u8], watch: &Watch) {
     let (pdu_type, pdu_len) = (air[AA_LEN] & PDU_TYPE_MASK, air[AA_LEN + 1]);
     if pdu_type != PDU_TYPE_CONNECT_IND || pdu_len < CONNECT_IND_MIN_LEN {
@@ -966,13 +1839,156 @@ fn follow_new_connection(air: &[u8], watch: &Watch) {
     watch.write().unwrap_or_else(PoisonError::into_inner).insert(aa, LinkSpec::ble(crc_init));
 }
 
-pub struct Receiver {
+/// Chunks between the filter and the decoder. Few, so that they stay in the CPU's cache.
+const SLOTS: usize = 4;
+
+/// Who does what in one push. A task is one chunk, to filter or for one group to decode.
+struct Progress {
+    chunks: usize,
+    next_fill: usize,
+    filled: [bool; SLOTS],
+    /// Per group, the chunks decoded so far
+    decoded: Vec<usize>,
+    decoding: Vec<bool>,
+    waiting: usize,
+    quit: bool,
+    failed: bool,
+}
+
+enum Task {
+    Fill(usize),
+    Decode(usize, usize),
+}
+
+impl Progress {
+    fn done(&self) -> bool {
+        self.decoded.iter().all(|d| *d == self.chunks)
+    }
+
+    /// Decoding comes first: it frees a slot whose samples are still in the cache.
+    fn take(&mut self) -> Option<Task> {
+        let ready = |g: &usize| !self.decoding[*g] && self.decoded[*g] < self.next_fill && self.filled[self.decoded[*g] % SLOTS];
+        if let Some(g) = (0..self.decoded.len()).filter(ready).min_by_key(|g| self.decoded[*g]) {
+            self.decoding[g] = true;
+            return Some(Task::Decode(g, self.decoded[g]));
+        }
+        let oldest = self.decoded.iter().min().copied().unwrap_or(0);
+        if self.next_fill < self.chunks.min(oldest + SLOTS) {
+            let i = self.next_fill;
+            self.next_fill += 1;
+            self.filled[i % SLOTS] = false;
+            return Some(Task::Fill(i));
+        }
+        None
+    }
+
+    fn finish(&mut self, task: &Task) {
+        match *task {
+            Task::Fill(i) => self.filled[i % SLOTS] = true,
+            Task::Decode(g, _) => {
+                self.decoding[g] = false;
+                self.decoded[g] += 1;
+            }
+        }
+    }
+}
+
+struct Input {
     channelizer: Channelizer,
-    channels: Vec<Channel>,
+    /// Sample index of the first new frame's newest sample
+    first_end: u64,
+    frames: usize,
+    links: Links,
+}
+
+/// What the threads of one receiver share. The locks other than `progress` are never contended.
+struct Shared {
+    progress: Mutex<Progress>,
+    changed: Condvar,
+    input: RwLock<Input>,
+    slots: [RwLock<Box<Chunk>>; SLOTS],
+    groups: Vec<Mutex<Group>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Tells the other threads if this one panics, so that they do not wait for it.
+struct FailGuard<'a>(&'a Shared);
+
+impl Drop for FailGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            lock(&self.0.progress).failed = true;
+            self.0.changed.notify_all();
+        }
+    }
+}
+
+impl Shared {
+    /// Takes tasks until the push is done, or for a helper until the receiver is dropped.
+    fn work(&self, helper: bool) {
+        let _guard = FailGuard(self);
+        let mut p = lock(&self.progress);
+        loop {
+            if p.quit || p.failed || !helper && p.done() {
+                break;
+            }
+            let Some(task) = p.take() else {
+                p.waiting += 1;
+                p = self.changed.wait(p).unwrap_or_else(PoisonError::into_inner);
+                p.waiting -= 1;
+                continue;
+            };
+            drop(p);
+            self.run(&task);
+            p = lock(&self.progress);
+            p.finish(&task);
+            if p.waiting > 0 {
+                self.changed.notify_all();
+            }
+        }
+        let failed = p.failed;
+        drop(p);
+        assert!(helper || !failed, "a decoder thread failed");
+    }
+
+    fn run(&self, task: &Task) {
+        let input = self.input.read().unwrap_or_else(PoisonError::into_inner);
+        match *task {
+            Task::Fill(i) => {
+                let at = i * CHUNK_FRAMES;
+                let mut chunk = self.slots[i % SLOTS].write().unwrap_or_else(PoisonError::into_inner);
+                let first_end = input.first_end + (at * DECIMATION) as u64;
+                input.channelizer.run(first_end, CHUNK_FRAMES.min(input.frames - at), &mut chunk);
+            }
+            Task::Decode(g, i) => {
+                let chunk = self.slots[i % SLOTS].read().unwrap_or_else(PoisonError::into_inner);
+                lock(&self.groups[g]).decode(&chunk, &input.links);
+            }
+        }
+    }
+}
+
+pub struct Receiver {
+    shared: Arc<Shared>,
+    helpers: Vec<JoinHandle<()>>,
+    rfs: Vec<u8>,
     pub watch: Watch,
     bursts: Bursts,
     watched: HashMap<u32, LinkSpec>,
     catch_up_window: u64,
+}
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        lock(&self.shared.progress).quit = true;
+        self.shared.changed.notify_all();
+        for h in self.helpers.drain(..) {
+            let _ = h.join();
+        }
+    }
 }
 
 impl Receiver {
@@ -985,73 +2001,112 @@ impl Receiver {
                 let mhz = center_mhz + offset_mhz;
                 let is_ble_channel = (FIRST_RF_MHZ..=LAST_RF_MHZ).contains(&mhz) && (mhz - FIRST_RF_MHZ) % RF_SPACING_MHZ == 0;
                 (offset_mhz.abs() <= MAX_BIN_OFFSET_MHZ && is_ble_channel)
-                    .then(|| Channel::new(((mhz - FIRST_RF_MHZ) / RF_SPACING_MHZ) as u8, k as usize, shapes.clone()))
+                    .then(|| Channel::new(((mhz - FIRST_RF_MHZ) / RF_SPACING_MHZ) as u8, k as usize / 2, shapes.clone()))
             })
             .collect();
-        // Wi-Fi keeps neighbouring bins busy: deal channels out so each thread's chunk spans the band.
-        let per = channels.len().div_ceil(THREADS);
-        channels.sort_by_key(|c| (c.rf as usize % per, c.rf));
-        let watched = watch.read().unwrap_or_else(PoisonError::into_inner).clone();
-        Receiver {
-            channelizer: Channelizer::new(),
-            channels,
-            watch,
-            bursts: Bursts::default(),
-            watched,
-            catch_up_window: CATCH_UP_WINDOW_SAMPLES,
+        // Wi-Fi keeps neighbouring bins busy: deal channels out so each group spans the band.
+        channels.sort_by_key(|c| (c.rf as usize % THREADS, c.rf));
+        let rfs = channels.iter().map(|c| c.rf).collect();
+        let mut groups = vec![];
+        // Columns without a channel stay at power 1: with 0 their noise level would shrink to denormal numbers, which are very slow.
+        let mut rows = [None; COLUMNS];
+        while !channels.is_empty() {
+            let column = groups.len() * GROUP;
+            let rest = channels.split_off(HALF.div_ceil(THREADS).min(channels.len()));
+            channels.iter().zip(&mut rows[column..]).for_each(|(c, row)| *row = Some(c.row));
+            groups.push(Mutex::new(Group {
+                gate: Gate::new(),
+                column,
+                channels,
+                held: Box::new([[0; GROUP]; CHUNK_FRAMES]),
+                out: vec![],
+                bursts: vec![],
+            }));
+            channels = rest;
         }
+        let watched = watch.read().unwrap_or_else(PoisonError::into_inner).clone();
+        let progress = Progress {
+            chunks: 0,
+            next_fill: 0,
+            filled: [false; SLOTS],
+            decoded: vec![0; groups.len()],
+            decoding: vec![false; groups.len()],
+            waiting: 0,
+            quit: false,
+            failed: false,
+        };
+        let input = Input {
+            channelizer: Channelizer::new((FIRST_RF_MHZ - center_mhz).rem_euclid(RF_SPACING_MHZ) as usize, rows),
+            first_end: 0,
+            frames: 0,
+            links: Links::new(watched.clone(), watch.clone()),
+        };
+        let shared = Arc::new(Shared {
+            progress: Mutex::new(progress),
+            changed: Condvar::new(),
+            input: RwLock::new(input),
+            slots: std::array::from_fn(|_| RwLock::new(Box::new(Chunk::new()))),
+            groups,
+        });
+        Receiver { shared, helpers: vec![], rfs, watch, bursts: Bursts::default(), watched, catch_up_window: CATCH_UP_WINDOW_SAMPLES }
     }
 
     pub fn rfs(&self) -> Vec<u8> {
-        self.channels.iter().map(|c| c.rf).collect()
+        self.rfs.clone()
     }
 
     pub fn push(&mut self, pos: u64, iq: &[u8], out: &mut Vec<Packet>) {
-        if pos != self.channelizer.next_sample {
-            self.channelizer.next_sample = pos;
-            self.channelizer.tail_re.fill(0.0);
-            self.channelizer.tail_im.fill(0.0);
-            for c in &mut self.channels {
-                c.reset();
-            }
-        }
-        let (ends, frames) = self.channelizer.push(iq);
-        let known = self.watch.read().unwrap_or_else(PoisonError::into_inner).clone();
-        let links = Links::new(&known, &self.watch);
-        let run = |channels: &mut [Channel]| {
-            let (mut out, mut bursts) = (vec![], vec![]);
-            for (bins, &t0) in frames.as_chunks::<BINS>().0.iter().zip(&ends) {
-                for c in channels.iter_mut() {
-                    c.sample(bins[c.bin], t0, &links, &mut out, &mut bursts);
+        let frames = {
+            let mut input = self.shared.input.write().unwrap_or_else(PoisonError::into_inner);
+            if pos != input.channelizer.next_sample {
+                input.channelizer.restart(pos);
+                for g in &self.shared.groups {
+                    lock(g).channels.iter_mut().for_each(Channel::reset);
                 }
             }
-            (out, bursts)
+            (input.first_end, input.frames) = input.channelizer.load(iq);
+            {
+                let known = self.watch.read().unwrap_or_else(PoisonError::into_inner);
+                if *known != input.links.known {
+                    input.links = Links::new(known.clone(), self.watch.clone());
+                }
+            }
+            input.frames
         };
-        let results = if ends.len() < PARALLEL_MIN_FRAMES {
-            vec![run(&mut self.channels)]
-        } else {
-            let per = self.channels.len().div_ceil(THREADS).max(1);
-            let run = &run;
-            std::thread::scope(|s| {
-                let handles: Vec<_> = self.channels.chunks_mut(per).map(|c| s.spawn(move || run(c))).collect();
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            })
-        };
+        {
+            let mut p = lock(&self.shared.progress);
+            p.chunks = frames.div_ceil(CHUNK_FRAMES);
+            p.next_fill = 0;
+            p.decoded.fill(0);
+            // A helper that wakes up for a small push finds nothing to do, so leave it asleep.
+            if frames >= PARALLEL_MIN_FRAMES && p.waiting > 0 {
+                self.shared.changed.notify_all();
+            }
+        }
+        if frames >= PARALLEL_MIN_FRAMES {
+            while self.helpers.len() + 1 < THREADS {
+                let shared = self.shared.clone();
+                self.helpers.push(std::thread::spawn(move || shared.work(true)));
+            }
+        }
+        self.shared.work(false);
         let (first_new, mut new_bursts) = (out.len(), vec![]);
-        for (packets, bursts) in results {
-            out.extend(packets);
-            new_bursts.extend(bursts);
+        for g in &self.shared.groups {
+            let mut g = lock(g);
+            out.append(&mut g.out);
+            new_bursts.append(&mut g.bursts);
         }
         out[first_new..].sort_by_key(|p| p.pos);
         new_bursts.sort_by_key(|b| b.pos);
         new_bursts.into_iter().for_each(|b| self.bursts.push(b));
-        self.catch_up(out);
+        let next_sample = self.shared.input.read().unwrap_or_else(PoisonError::into_inner).channelizer.next_sample;
+        self.catch_up(next_sample, out);
     }
 
     #[inline(never)]
-    fn catch_up(&mut self, out: &mut Vec<Packet>) {
-        let Receiver { channelizer, watch, bursts, .. } = self;
-        let horizon = channelizer.next_sample.saturating_sub(self.catch_up_window);
+    fn catch_up(&mut self, next_sample: u64, out: &mut Vec<Packet>) {
+        let Receiver { watch, bursts, .. } = self;
+        let horizon = next_sample.saturating_sub(self.catch_up_window);
         while bursts.ring.front().is_some_and(|b| b.pos < horizon) {
             bursts.pop_front();
         }
@@ -1237,7 +2292,7 @@ mod tests {
     fn finds_the_closest_known_link() {
         let watch = new_watch();
         let known: HashMap<u32, LinkSpec> = [0x5065_1234u32, 0x5065_1237, 0xa1b2_c3d4].map(|aa| (aa, LinkSpec::ble(aa))).into();
-        let links = Links::new(&known, &watch);
+        let links = Links::new(known, watch);
         let near = |bits| links.near(bits).map(|l| l.0);
         assert_eq!(near(0x5065_1237), Some(0x5065_1237));
         assert_eq!(near(0x5065_1234 ^ 0x8000_0000), Some(0x5065_1234));
@@ -1452,7 +2507,8 @@ mod tests {
             links.remove(&other_aa);
             links.insert(link_aa, spec);
         }
-        rx.push(rx.channelizer.next_sample, &[], &mut out);
+        let next_sample = rx.shared.input.read().unwrap().channelizer.next_sample;
+        rx.push(next_sample, &[], &mut out);
         assert_eq!(
             out.iter().filter(|p| p.aa == link_aa).map(|p| p.air[AA_LEN + HEADER_LEN]).collect::<Vec<_>>(),
             (0..count as u8).collect::<Vec<_>>()
