@@ -16,8 +16,9 @@ const DATAGRAM_HEADER_LEN: usize = 32;
 const SAMPLES_PER_DATAGRAM: u64 = 672;
 // About 2 ms of samples per push: enough frames to split across threads, short enough for the socket buffer.
 const BLOCK_DATAGRAMS: usize = 128;
-// Blocks waiting for the DSP: 64 blocks hold about 140 ms.
-const QUEUE_BLOCKS: usize = 64;
+// Blocks waiting for the DSP: 448 blocks hold about 1 s, up to 80 MB per board. This rides out moments when other programs need
+// the CPU. Keep it below MAX_LAG_PS, so that the other board is still waited for.
+const QUEUE_BLOCKS: usize = 448;
 const HTTP_PORT: u16 = 80;
 /// The port the board sends its samples from
 const STREAM_PORT: u16 = 54609;
