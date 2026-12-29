@@ -6,6 +6,7 @@ Each version has its own folder with the files and `opensnout.patch`, which hold
 
 - 2026-12-21: when no DHCP server answers within 10 seconds, the board gives itself and the connected computer an address.
 - 2026-12-22: the board reports its firmware version.
+- Not released yet, in [`next/opensnout.patch`](next/opensnout.patch): the sample loopback uses GPIO45/46 instead of GPIO33/34, so the USB Serial/JTAG port stays available while the firmware runs. It includes all changes above.
 
 ## Build
 
@@ -22,8 +23,8 @@ idf.py --preview -B build-stream -DIDF_TARGET=esp32s31 \
 
 ## Publish a new version
 
-1. Build it with the new number in `-DPROJECT_VER`.
-2. Copy `bootloader/bootloader.bin`, `partition_table/partition-table.bin`, `esp_sdr.bin` and the patch to a new folder, such as `firmware/1.1.0`.
+1. Build it with the new number in `-DPROJECT_VER`. If there is a `next/opensnout.patch`, apply that one.
+2. Copy `bootloader/bootloader.bin`, `partition_table/partition-table.bin`, `esp_sdr.bin` and the patch to a new folder, such as `firmware/1.1.0`, and delete `next`.
 3. Add it to the list: `node scripts/add-firmware.mjs 1.1.0 "What changed"`
 4. Run `node test/firmware.mjs`, commit, and push to `main`. OpenSnout offers it a few minutes later.
 
