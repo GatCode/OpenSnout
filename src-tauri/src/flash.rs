@@ -12,6 +12,9 @@ const MACOS_DUPLICATE_PORT_PREFIX: &str = "/dev/tty.";
 /// Silicon Labs, which makes the board's USB serial chip: such ports come first in the list.
 const BOARD_UART_VID: u16 = 0x10c4;
 
+/// The chip's own USB Serial/JTAG port. Restarting over its RTS line leaves the ESP32-S31 stuck, the watchdog works.
+const USB_JTAG_PID: u16 = 0x1001;
+
 pub fn ports() -> Vec<(String, String)> {
     let mut v: Vec<_> = serialport::available_ports()
         .unwrap_or_default()
@@ -72,14 +75,19 @@ pub fn flash(port: &str, parts: &[(u32, Vec<u8>)], progress: Progress) -> Result
         .flow_control(serialport::FlowControl::None)
         .open_native()
         .map_err(|e| format!("Could not open {port}: {e}"))?;
-    let conn = Connection::new(serial, usb, ResetAfterOperation::HardReset, ResetBeforeOperation::DefaultReset, CONNECT_BAUD);
+    let conn = Connection::new(serial, usb, ResetAfterOperation::NoResetNoStub, ResetBeforeOperation::DefaultReset, CONNECT_BAUD);
     let mut f = Flasher::connect(conn, true, true, false, Some(Chip::Esp32s31), Some(FLASH_BAUD)).map_err(|e| {
         format!("No ESP32-S31 answered on {port} ({e}). Use the board's UART connector, or hold BOOT while pressing RESET and try again.")
     })?;
     let segments: Vec<_> = parts.iter().map(|(offset, data)| Segment::new(*offset, data)).collect();
     f.write_bins_to_flash(&segments, &mut Report { progress: progress.clone(), part: 0, parts: segments.len(), total: 1 })
         .map_err(|e| e.to_string())?;
-    f.connection().reset_after(true, Chip::Esp32s31).ok();
+    // Everything is written and verified, so an error from here on is not a failed install.
+    if f.connection().usb_pid() == USB_JTAG_PID {
+        Chip::Esp32s31.rtc_wdt_reset(f.connection()).ok();
+    } else {
+        f.connection().reset().ok();
+    }
     *progress.lock().unwrap() = ("Done".into(), 1.0);
     Ok(())
 }
