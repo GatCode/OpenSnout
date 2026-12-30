@@ -307,6 +307,10 @@ struct Links {
     known: HashMap<u32, LinkSpec>,
     /// Which values the three parts of the known access addresses take. With up to 2 wrong bits, one part is still right.
     parts: [[bool; 1 << AA_PART_BITS]; AA_PARTS],
+    /// The known links in the order of each part. A long capture knows many links, so only those that share a part are compared.
+    by_part: [Vec<(u32, LinkSpec)>; AA_PARTS],
+    /// Where the links with each value of a part start in `by_part`
+    starts: [Vec<usize>; AA_PARTS],
     watch: Watch,
 }
 
@@ -320,7 +324,15 @@ impl Links {
         for aa in known.keys() {
             parts.iter_mut().zip(aa_parts(*aa)).for_each(|(seen, part)| seen[part] = true);
         }
-        Links { known, parts, watch }
+        let by_part: [Vec<_>; AA_PARTS] = std::array::from_fn(|i| {
+            let mut links: Vec<_> = known.iter().map(|(aa, spec)| (*aa, *spec)).collect();
+            links.sort_unstable_by_key(|(aa, _)| (aa_parts(*aa)[i], *aa));
+            links
+        });
+        let starts = std::array::from_fn(|i| {
+            (0..=1 << AA_PART_BITS).map(|value| by_part[i].partition_point(|(aa, _)| aa_parts(*aa)[i] < value)).collect()
+        });
+        Links { known, parts, by_part, starts, watch }
     }
 
     #[inline(always)]
@@ -337,8 +349,9 @@ impl Links {
         if !self.may_be_near(bits) {
             return None;
         }
-        let (aa, spec) = self.known.iter().min_by_key(|(aa, _)| (*aa ^ bits).count_ones())?;
-        ((aa ^ bits).count_ones() <= MAX_AA_ERRORS).then_some((*aa, *spec))
+        let sharing = |(i, part): (usize, usize)| &self.by_part[i][self.starts[i][part]..self.starts[i][part + 1]];
+        let errors = |link: &&(u32, LinkSpec)| (link.0 ^ bits).count_ones();
+        aa_parts(bits).into_iter().enumerate().flat_map(sharing).min_by_key(errors).filter(|link| errors(link) <= MAX_AA_ERRORS).copied()
     }
 }
 
@@ -2300,6 +2313,22 @@ mod tests {
             assert_eq!(near(0xa1b2_c3d4 ^ 1 << a ^ 1 << b), Some(0xa1b2_c3d4));
         }
         assert_eq!(near(0xa1b2_c3d4 ^ 0x0010_0401), None);
+    }
+
+    #[test]
+    fn finds_the_closest_of_many_links() {
+        let mut state = 1u32;
+        let mut random = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state ^ state >> 15
+        };
+        let known: HashMap<_, _> = (0..3000).map(|_| (random(), LinkSpec::ble(0))).collect();
+        let links = Links::new(known.clone(), new_watch());
+        for aa in known.keys().copied().take(500).chain((0..500).map(|i| i * 8_589_934)) {
+            let bits = aa ^ (1 << (random() % 32)) ^ (1 << (random() % 32));
+            let closest = known.keys().map(|aa| (aa ^ bits).count_ones()).min().filter(|errors| *errors <= MAX_AA_ERRORS);
+            assert_eq!(links.near(bits).map(|(aa, _)| (aa ^ bits).count_ones()), closest);
+        }
     }
 
     #[test]

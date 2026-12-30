@@ -17,6 +17,13 @@ export function watchList(model) {
     .map(l => ({ aa: l.aa, crcInit: l.crcInit >>> 0, crcPoly: l.crc.poly, crcBits: l.crc.bits, whitening: whiteningSeed(l) }));
 }
 
+const watchKey = w => `${w.aa}:${w.crcInit}:${w.crcPoly}:${w.crcBits}:${w.whitening}`;
+/** What to ask the receiver for. It forgets a link that was silent for a minute, so links that can come back are asked for each time. */
+export function linksToAsk(model, sent) {
+  return watchList(model).filter(w => { const l = model.links.get(w.aa); return !(l.conn || l.cis) || !sent.has(watchKey(w)); });
+}
+export const markSent = (list, sent) => { for (const w of list) sent.add(watchKey(w)); };
+
 const onAir = (p, links) => {
   const link = links.get(p.aa), seed = link ? whiteningSeed(link) : null, bytes = p.air.subarray(4);
   return seed === null ? whiten(bytes, rfToChannel(p.rf)) : whitenWithSeed(bytes, seed);
