@@ -15,7 +15,7 @@ import { audioStreams, presetExtension, resolveCodec, routeTracks, streamFrames,
 import { loadLc3 } from '../app/lib/lc3.js';
 import builtins from '../app/ext/index.js';
 import { loadExtension } from '../app/lib/userext.js';
-import { BANDS, livePacket, watchList, toTxt } from '../app/lib/live.js';
+import { BANDS, linksToAsk, livePacket, markSent, toTxt } from '../app/lib/live.js';
 import { isSnout, readSnout, writeSnout } from '../app/lib/snout.js';
 import { isPcap, readPcap, toPcap } from '../app/lib/pcap.js';
 
@@ -296,8 +296,6 @@ async function findBoards(a) {
   return found.map(b => ({ ...b, band: b.ok ? BANDS[ok.indexOf(b)] || null : null }));
 }
 
-const watchKey = w => `${w.aa}:${w.crcInit}:${w.crcPoly}:${w.crcBits}:${w.whitening}`;
-
 async function poll() {
   const r = await rust('poll').catch(e => { cap.error = e.message; return null; });
   if (!r) return;
@@ -307,8 +305,8 @@ async function poll() {
   cap.packets.sort((a, b) => a.t - b.t).forEach((p, i) => { p.index = i; });
   S.packets = cap.packets;
   S.model = buildModel(cap.packets, { keys: {}, extensions: userExts() });
-  const list = watchList(S.model).filter(w => !cap.sent.has(watchKey(w)));
-  if (list.length) await rust('watch', { list }).then(() => list.forEach(w => cap.sent.add(watchKey(w))), e => { cap.error = `Cannot follow new links: ${e.message}`; });
+  const list = linksToAsk(S.model, cap.sent);
+  if (list.length) await rust('watch', { list }).then(() => markSent(list, cap.sent), e => { cap.error = `Cannot follow new links: ${e.message}`; });
 }
 
 async function captureStart(a) {

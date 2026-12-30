@@ -200,17 +200,17 @@ fn link_from_json(v: &serde_json::Value) -> Result<(u32, sniff::LinkSpec), Strin
     Ok((required("aa")?, spec))
 }
 
-pub fn watch_links(watch: Option<&sniff::Watch>, list: &[serde_json::Value]) -> Result<(), String> {
+fn watch_links(capture: Option<&board::Capture>, list: &[serde_json::Value]) -> Result<(), String> {
     let links = list.iter().map(link_from_json).collect::<Result<Vec<_>, _>>()?;
-    if let Some(watch) = watch {
-        watch.write().unwrap_or_else(PoisonError::into_inner).extend(links);
+    if let Some(capture) = capture {
+        capture.follow(links);
     }
     Ok(())
 }
 
 #[tauri::command]
 fn capture_watch(s: State<'_, Sniffer>, list: Vec<serde_json::Value>) -> Result<(), String> {
-    watch_links(s.capture.lock().unwrap().as_ref().map(|c| &c.watch), &list)
+    watch_links(s.capture.lock().unwrap().as_ref(), &list)
 }
 
 #[tauri::command]
@@ -234,8 +234,7 @@ fn capture_command(cap: &mut Option<board::Capture>, req: &serde_json::Value) ->
             Ok(serde_json::json!(null))
         }
         "poll" => Ok(cap.as_ref().map_or(serde_json::json!(null), poll_json)),
-        "watch" => watch_links(cap.as_ref().map(|c| &c.watch), req["list"].as_array().map_or(&[][..], |v| v.as_slice()))
-            .map(|_| serde_json::json!(null)),
+        "watch" => watch_links(cap.as_ref(), req["list"].as_array().map_or(&[][..], |v| v.as_slice())).map(|_| serde_json::json!(null)),
         "stop" => {
             drop(cap.take());
             Ok(serde_json::json!(null))

@@ -1,6 +1,6 @@
-use crate::sniff::{Packet, Receiver, Watch, FS};
+use crate::sniff::{LinkSpec, Packet, Receiver, Watch, ADV_AA, FS};
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
@@ -16,8 +16,9 @@ const DATAGRAM_HEADER_LEN: usize = 32;
 const SAMPLES_PER_DATAGRAM: u64 = 672;
 // About 2 ms of samples per push: enough frames to split across threads, short enough for the socket buffer.
 const BLOCK_DATAGRAMS: usize = 128;
-// Blocks waiting for the DSP: 64 blocks hold about 140 ms.
-const QUEUE_BLOCKS: usize = 64;
+// Blocks waiting for the DSP: 448 blocks hold about 1 s, up to 80 MB per board. This rides out moments when other programs need
+// the CPU. Keep it below MAX_LAG_PS, so that the other board is still waited for.
+const QUEUE_BLOCKS: usize = 448;
 const HTTP_PORT: u16 = 80;
 /// The port the board sends its samples from
 const STREAM_PORT: u16 = 54609;
@@ -205,6 +206,9 @@ pub struct Shared {
     heard: VecDeque<Heard>,
     /// Packets with a bad CRC, and how far every board must be decoded before they are shown
     held: Vec<(Heard, f64, Value)>,
+    /// When a good packet of each watched link was last heard, or the link was last asked for, in capture time
+    alive_ps: HashMap<u32, f64>,
+    links_checked_ps: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -228,6 +232,9 @@ const HOLD_PS: f64 = 5e9;
 const MAX_LAG_PS: f64 = 1e12;
 /// Covers the 2 s that the receivers catch up on, and the longest wait.
 const HEARD_PS: f64 = 4e12;
+/// A link this long without a good packet is no longer looked for. A connection ends after at most 32 s without one.
+const SILENT_LINK_PS: f64 = 60e12;
+const CHECK_LINKS_PS: f64 = 1e12;
 
 impl Heard {
     /// A strong packet is also heard on other channels: folded by 40 MHz on the other board, or as a faint copy on the same board.
@@ -255,6 +262,7 @@ impl Shared {
             let heard = Heard { board: i, t_ps, rf: p.rf, aa: p.aa, rssi_dbfs: p.rssi_dbfs };
             self.heard.push_back(heard);
             if p.crc_ok {
+                self.alive_ps.insert(p.aa, decoded_ps);
                 self.boards[i].packets += 1;
                 self.packets.push(to_json(&p, t_ps, i));
             } else {
@@ -276,6 +284,19 @@ impl Shared {
             self.heard.pop_front();
         }
     }
+
+    /// Every link that is looked for costs time and lets noise pass as a packet, so a long capture must not keep the ended ones.
+    fn forget_silent_links(&mut self, watch: &Watch) {
+        let now = self.decoded_ps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if now < self.links_checked_ps + CHECK_LINKS_PS {
+            return;
+        }
+        self.links_checked_ps = now;
+        let mut links = watch.write().unwrap_or_else(PoisonError::into_inner);
+        let alive_ps = &mut self.alive_ps;
+        links.retain(|aa, _| *aa == ADV_AA || now - *alive_ps.entry(*aa).or_insert(now) < SILENT_LINK_PS);
+        alive_ps.retain(|aa, _| links.contains_key(aa));
+    }
 }
 
 pub struct Capture {
@@ -286,6 +307,15 @@ pub struct Capture {
 }
 
 impl Capture {
+    /// Looks for these links until they have been silent for a while. Asking again keeps them longer.
+    pub fn follow(&self, links: Vec<(u32, LinkSpec)>) {
+        let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        for (aa, _) in &links {
+            shared.alive_ps.remove(aa);
+        }
+        self.watch.write().unwrap_or_else(PoisonError::into_inner).extend(links);
+    }
+
     pub fn start(boards: Vec<(String, i32)>, watch: Watch) -> Result<Capture, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let stats = boards.iter().map(|(a, c)| BoardStats { addr: a.clone(), center: *c, ..Default::default() }).collect();
@@ -549,6 +579,7 @@ fn decode(i: usize, center: i32, shared: &Mutex<Shared>, watch: Watch, blocks: s
         b.lost += block.lost;
         let decoded_ps = block.offset_ps + block.end() as f64 * 1e12 / FS;
         s.add(i, block.offset_ps, decoded_ps, found.drain(..));
+        s.forget_silent_links(&watch);
     }
 }
 
@@ -608,6 +639,29 @@ mod tests {
         assert_eq!(s.packets.len(), 5);
         s.add(1, 0.0, 2e12, std::iter::empty());
         assert_eq!(s.packets.len(), 6);
+    }
+
+    #[test]
+    fn forgets_links_that_went_silent() {
+        let watch = crate::sniff::new_watch();
+        let mut s = Shared::new(vec![BoardStats::default(), BoardStats::default()]);
+        let packet = |aa, crc_ok| Packet { pos: 0, rf: 0, aa, phy: 0, air: vec![0], rssi_dbfs: -20.0, fo_khz: 0.0, crc_ok };
+        let known = |watch: &Watch| {
+            let mut aas: Vec<_> = watch.read().unwrap().keys().copied().filter(|aa| *aa != ADV_AA).collect();
+            aas.sort();
+            aas
+        };
+        for aa in 1..=3 {
+            watch.write().unwrap().insert(aa, LinkSpec::ble(0));
+        }
+        // Link 1 keeps sending, link 2 is only noise with a bad CRC, link 3 is silent.
+        for second in 1..=100 {
+            s.add(second % 2, 0.0, second as f64 * 1e12, [packet(1, true), packet(2, false)].into_iter());
+            s.forget_silent_links(&watch);
+            assert_eq!(known(&watch), if second <= 60 { vec![1, 2, 3] } else { vec![1] }, "after {second} s");
+        }
+        assert!(watch.read().unwrap().contains_key(&ADV_AA));
+        assert_eq!(s.alive_ps.len(), 1);
     }
 
     /// A board that never answers "start", and streams only if told to. Returns its address and the operations it received.

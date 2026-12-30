@@ -8,7 +8,7 @@ import { audioStreams, frameReport, lc3File, presetExtension, resolveCodec, rout
 import { CONCEALED, IDLE, MUTED, RECEIVED, loadLc3, markIdle } from './lib/lc3.js';
 import extensions, { files as extFiles } from './ext/index.js';
 import { loadExtension, TEMPLATE } from './lib/userext.js';
-import { BANDS, livePacket, watchList, toTxt } from './lib/live.js';
+import { BANDS, livePacket, linksToAsk, markSent, toTxt } from './lib/live.js';
 import { Follow, remember, restore, rowIndex } from './lib/follow.js';
 import { listRows, packetName, packetPayload, packetStatus } from './lib/rows.js';
 import { isSnout, readSnout, writeSnout } from './lib/snout.js';
@@ -1496,13 +1496,12 @@ function liveStatus() {
   status(`Capturing · ${n.toLocaleString()} packets (${rate}/s)${span > LIVE_WINDOW_PS ? ` · showing the last ${LIVE_WINDOW_PS / 1e12} s` : ''} · ${[...cap.stats.map(board), cap.watchError].filter(Boolean).join(' · ')}`);
 }
 
-const watchKey = w => `${w.aa}:${w.crcInit}:${w.crcPoly}:${w.crcBits}:${w.whitening}`;
 async function followLinks(model) {
-  const list = watchList(model).filter(w => !cap.sent.has(watchKey(w)));
+  const list = linksToAsk(model, cap.sent);
   if (!list.length) return;
   try {
     await native.invoke('capture_watch', { list });
-    for (const w of list) cap.sent.add(watchKey(w));
+    markSent(list, cap.sent);
     cap.watchError = '';
   } catch (e) { cap.watchError = `Cannot follow new links: ${e}`; }
 }
